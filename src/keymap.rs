@@ -26,6 +26,11 @@ pub(crate) enum Command {
     ToggleDetails,
     ToggleHelp,
     Update,
+    Refresh,
+    OpenInTab,
+    OpenInSplit,
+    CopyPath,
+    RenameTarget,
     Filter(Source),
     FocusCycle,
     Collapse,
@@ -590,8 +595,92 @@ fn merged_admissions(picker: &PickerConfig) -> Vec<MergedAdmission> {
     decisions
 }
 
+fn refresh_binding(picker: &PickerConfig) -> Option<Keybind> {
+    let spec = configured_key(&picker.refresh_key, Scope::Always)?;
+    if matches_host_prefix(&spec, picker.known_host_ctrl_prefix) {
+        return None;
+    }
+    let reserved_base = base_registry(
+        picker,
+        Availability {
+            template: true,
+            update: true,
+            close: true,
+        },
+    );
+    if key_collision(picker, &reserved_base, &spec).is_some() {
+        return None;
+    }
+    Some(binding(
+        Command::Refresh,
+        vec![spec],
+        "refresh",
+        "View",
+        None,
+    ))
+}
+
+fn optional_binding(
+    picker: &PickerConfig,
+    reserved_base: &[Keybind],
+    key: Option<&str>,
+    command: Command,
+    label: &'static str,
+    group: &'static str,
+) -> Option<Keybind> {
+    let spec = configured_key(key?, Scope::Always)?;
+    if matches_host_prefix(&spec, picker.known_host_ctrl_prefix) {
+        return None;
+    }
+    if key_collision(picker, reserved_base, &spec).is_some() {
+        return None;
+    }
+    Some(binding(command, vec![spec], label, group, None))
+}
+
 fn registered_bindings(picker: &PickerConfig, availability: Availability) -> Vec<Keybind> {
     let mut bindings = base_registry(picker, availability);
+    if let Some(refresh) = refresh_binding(picker) {
+        bindings.push(refresh);
+    }
+    let reserved_base = base_registry(
+        picker,
+        Availability {
+            template: true,
+            update: true,
+            close: true,
+        },
+    );
+    for (key, command, label, group) in [
+        (
+            picker.open_in_tab_key.as_deref(),
+            Command::OpenInTab,
+            "open in tab",
+            "Actions",
+        ),
+        (
+            picker.open_in_split_key.as_deref(),
+            Command::OpenInSplit,
+            "open in split",
+            "Actions",
+        ),
+        (
+            picker.copy_path_key.as_deref(),
+            Command::CopyPath,
+            "copy path",
+            "Actions",
+        ),
+        (
+            picker.rename_key.as_deref(),
+            Command::RenameTarget,
+            "rename",
+            "Actions",
+        ),
+    ] {
+        if let Some(opt) = optional_binding(picker, &reserved_base, key, command, label, group) {
+            bindings.push(opt);
+        }
+    }
     bindings.extend(
         merged_admissions(picker)
             .into_iter()
@@ -684,6 +773,11 @@ fn binding_path(picker: &PickerConfig, binding: &Keybind) -> String {
         Command::Filter(source) => picker.filter_setting_path(source),
         Command::OpenTemplate => "picker.directory_template_key [when template available]".into(),
         Command::Update => "legacy Update [when update available]".into(),
+        Command::Refresh => "picker.refresh_key".into(),
+        Command::OpenInTab => "picker.open_in_tab_key".into(),
+        Command::OpenInSplit => "picker.open_in_split_key".into(),
+        Command::CopyPath => "picker.copy_path_key".into(),
+        Command::RenameTarget => "picker.rename_key".into(),
         Command::ToggleDetails => "legacy TogglePreview".into(),
         _ => format!("legacy {:?}", binding.command),
     }
@@ -976,7 +1070,8 @@ mod tests {
             let event = KeyEvent::new(KeyCode::F(number), KeyModifiers::NONE);
             let expected = match number {
                 5 => Some(Command::Update),
-                8 => None,
+                // N15 runtime ownership: Command::Refresh owns F8.
+                8 => Some(Command::Refresh),
                 _ => Some(Command::FocusCycle),
             };
             assert_eq!(
@@ -1107,8 +1202,9 @@ mod tests {
             ] {
                 let mut picker = isolated_merged_key(&candidate, refresh);
                 picker.refresh_key = refresh.into();
-                if resolve(&picker, merged, Availability::default(), event)
-                    == Some(candidate.clone())
+                // N15 runtime ownership: Command::Refresh owns non-colliding refresh keys while blocking merged candidates.
+                let expected_owner = matches!(refresh, "f8" | "ctrl-g").then_some(Command::Refresh);
+                if resolve(&picker, merged, Availability::default(), event) != expected_owner
                     || effective_bindings(&picker, merged, Availability::default())
                         .iter()
                         .any(|binding| binding.command == candidate)
@@ -1211,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    fn spec3_refresh_admission_reports_every_candidate_and_has_no_runtime_owner() {
+    fn spec3_refresh_admission_reports_every_candidate_and_owns_runtime_key() {
         for candidate in [
             Command::FocusCycle,
             Command::Collapse,
@@ -1245,7 +1341,11 @@ mod tests {
                     Focus::Details,
                 ] {
                     let context = context(Presentation::Merged, VimState::Search, focus);
-                    assert_eq!(resolve(&picker, context, availability, ctrl('g')), None);
+                    // N15 runtime ownership: Command::Refresh owns picker.refresh_key while blocking conflicting merged candidates.
+                    assert_eq!(
+                        resolve(&picker, context, availability, ctrl('g')),
+                        Some(Command::Refresh)
+                    );
                     assert!(effective_bindings(&picker, context, availability)
                         .iter()
                         .all(|binding| binding.command != candidate));
@@ -1446,17 +1546,24 @@ mod tests {
                     close: true,
                 },
             ] {
-                for code in [KeyCode::F(6), KeyCode::F(8)] {
-                    assert_eq!(
-                        resolve(
-                            &picker,
-                            legacy,
-                            available,
-                            KeyEvent::new(code, KeyModifiers::NONE)
-                        ),
-                        None
-                    );
-                }
+                assert_eq!(
+                    resolve(
+                        &picker,
+                        legacy,
+                        available,
+                        KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE)
+                    ),
+                    None
+                );
+                assert_eq!(
+                    resolve(
+                        &picker,
+                        legacy,
+                        available,
+                        KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)
+                    ),
+                    Some(Command::Refresh)
+                );
                 let commands: Vec<_> = effective_bindings(&picker, legacy, available)
                     .into_iter()
                     .map(|binding| binding.command)
@@ -1518,7 +1625,7 @@ mod tests {
                 available,
                 KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)
             ),
-            None
+            Some(Command::Refresh)
         );
         let labels: Vec<_> = effective_bindings(
             &picker,
@@ -1534,10 +1641,10 @@ mod tests {
             "expand",
             "technical Details",
             "full reset",
+            "refresh",
         ] {
             assert!(labels.iter().any(|label| label == expected));
         }
-        assert!(!labels.iter().any(|label| label.contains("refresh")));
     }
 
     #[test]
@@ -1572,6 +1679,7 @@ mod tests {
             refresh_key: "F8".into(),
             ..PickerConfig::default()
         };
+        // N15 runtime ownership: Command::Refresh owns F8 while FocusCycle is blocked.
         assert_eq!(
             resolve(
                 &picker,
@@ -1579,7 +1687,7 @@ mod tests {
                 available,
                 KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE)
             ),
-            None
+            Some(Command::Refresh)
         );
         assert!(config_diagnostics(&picker)
             .iter()
@@ -2334,5 +2442,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn optional_secondary_command_keys_register_when_configured_and_leave_defaults_unchanged() {
+        let legacy = context(Presentation::Legacy, VimState::Search, Focus::Query);
+        let available = Availability::default();
+        let default_picker = PickerConfig::default();
+        assert_eq!(resolve(&default_picker, legacy, available, ctrl('y')), None);
+
+        let configured = PickerConfig {
+            copy_path_key: Some("ctrl-y".into()),
+            ..PickerConfig::default()
+        };
+        assert_eq!(
+            resolve(&configured, legacy, available, ctrl('y')),
+            Some(Command::CopyPath)
+        );
     }
 }

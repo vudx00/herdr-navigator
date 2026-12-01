@@ -252,6 +252,11 @@ pub(crate) enum Effect {
     ToggleMark,
     CloseWorkspace,
     Update,
+    Refresh,
+    OpenInTab,
+    OpenInSplit,
+    CopyPath,
+    RenameTarget,
     Guidance(String),
 }
 
@@ -577,6 +582,11 @@ fn execute(
             Vec::new()
         }
         Command::Update => vec![Effect::Update],
+        Command::Refresh => vec![Effect::Refresh],
+        Command::OpenInTab => vec![Effect::OpenInTab],
+        Command::OpenInSplit => vec![Effect::OpenInSplit],
+        Command::CopyPath => vec![Effect::CopyPath],
+        Command::RenameTarget => vec![Effect::RenameTarget],
         Command::Filter(source) => {
             let vim_filter = context.config.vim_mode
                 && state.vim == VimState::Normal
@@ -646,7 +656,9 @@ fn activate(rows: &Rows, actions: &ActionAvailability, slot: Slot) -> Vec<Effect
     }
     if actions.reject_unavailable {
         if let Some(reason) = &selected.unavailable {
-            return vec![Effect::Rejected(reason.clone())];
+            if !crate::actions::is_unknown_cwd_veto_reason(reason) {
+                return vec![Effect::Rejected(reason.clone())];
+            }
         }
     }
     let intent = ActivationIntent {

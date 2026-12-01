@@ -444,6 +444,8 @@ pub(crate) struct Entry {
     pub(crate) pane: Option<PaneMetadata>,
     pub(crate) template_file: Option<OwnedPath>,
     pub(crate) action_conflict: Option<String>,
+    pub(crate) worktree: Option<String>,
+    pub(crate) open_in: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -538,6 +540,8 @@ impl Entry {
             pane: None,
             template_file: None,
             action_conflict: None,
+            worktree: None,
+            open_in: None,
         }
     }
     pub(crate) fn target(&self) -> Option<&LiveTarget> {
@@ -639,6 +643,9 @@ impl Entry {
         push(&mut fields, &self.subtitle);
         if let Some(label) = self.workspace_label.as_deref() {
             push(&mut fields, label);
+        }
+        if let Some(worktree) = self.worktree.as_deref() {
+            push(&mut fields, worktree);
         }
         push(&mut fields, self.source_name());
         for term in &self.search_terms {

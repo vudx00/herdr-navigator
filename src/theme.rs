@@ -1,11 +1,6 @@
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::PathBuf};
 
 use ratatui::style::Color;
-
-use crate::paths::home;
 
 #[derive(Clone)]
 pub(crate) struct Theme {
@@ -498,10 +493,7 @@ impl Theme {
 }
 
 fn herdr_config_path() -> PathBuf {
-    if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-        return Path::new(&xdg).join("herdr/config.toml");
-    }
-    home().join(".config/herdr/config.toml")
+    crate::paths::config_home().join("herdr/config.toml")
 }
 
 fn normalize_theme_name(name: &str) -> String {

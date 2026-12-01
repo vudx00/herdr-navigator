@@ -342,7 +342,10 @@ fn spec3_reducer_keeps_reservations_stable_as_runtime_owners_toggle() {
         refresh.template = true;
         refresh.close = true;
         refresh.update = true;
-        refresh.assert_ignored(key(KeyCode::F(8)));
+        refresh.state.reconcile_query(&refresh.query);
+        let before = refresh.snapshot();
+        assert_eq!(refresh.press(key(KeyCode::F(8))), [Effect::Refresh]);
+        assert_eq!(refresh.snapshot(), before);
     }
 }
 

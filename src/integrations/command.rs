@@ -24,43 +24,88 @@ struct IntegrationItem {
     kind: String,
 }
 
+#[cfg(test)]
 pub(crate) fn collect(integrations: &[IntegrationConfig]) -> Vec<Entry> {
+    collect_with_diagnostic(integrations).0
+}
+
+pub(crate) fn collect_with_diagnostic(
+    integrations: &[IntegrationConfig],
+) -> (Vec<Entry>, Vec<String>) {
     let enabled = integrations
         .iter()
         .filter(|integration| integration.enabled)
         .collect::<Vec<_>>();
     let mut entries = Vec::new();
+    let mut diagnostics = Vec::new();
     thread::scope(|scope| {
         for chunk in enabled.chunks(4) {
             let handles = chunk
                 .iter()
-                .map(|integration| scope.spawn(|| collect_one(integration)))
+                .map(|integration| scope.spawn(|| collect_one_with_diagnostic(integration)))
                 .collect::<Vec<_>>();
             for handle in handles {
-                entries.extend(handle.join().unwrap_or_default());
+                if let Ok((item_entries, diagnostic)) = handle.join() {
+                    entries.extend(item_entries);
+                    if let Some(diagnostic) = diagnostic {
+                        diagnostics.push(diagnostic);
+                    }
+                }
             }
         }
     });
-    entries
+    (entries, diagnostics)
 }
 
-fn collect_one(integration: &IntegrationConfig) -> Vec<Entry> {
+fn collect_one_with_diagnostic(integration: &IntegrationConfig) -> (Vec<Entry>, Option<String>) {
     if integration.id.trim().is_empty() || integration.open.trim().is_empty() {
-        return vec![];
+        return (vec![], None);
     }
     let Ok(stdout) = run_shell_capture(
         &integration.collect,
         integration.collect_timeout_ms,
         integration.max_output_bytes,
     ) else {
-        return vec![];
+        return (vec![], Some(diagnostic_for_integration(integration)));
     };
-    parse_items(&stdout)
-        .unwrap_or_default()
+    let Ok(items) = parse_items(&stdout) else {
+        return (vec![], Some(diagnostic_for_integration(integration)));
+    };
+    let entries = items
         .into_iter()
         .filter(|item| !item.id.trim().is_empty())
         .map(|item| entry_from_item(integration, item))
-        .collect()
+        .collect();
+    (entries, None)
+}
+
+fn diagnostic_for_integration(integration: &IntegrationConfig) -> String {
+    let raw_name = if integration.label.trim().is_empty() {
+        &integration.id
+    } else {
+        &integration.label
+    };
+    format!(
+        "integration {}: collect failed",
+        sanitize_integration_name(raw_name)
+    )
+}
+
+fn sanitize_integration_name(raw: &str) -> String {
+    let mut cleaned = raw.trim().to_string();
+    while cleaned.contains(".sock") {
+        cleaned = cleaned.replace(".sock", "");
+    }
+    cleaned = cleaned.replace('/', "_");
+    while cleaned.contains("Local") {
+        cleaned = cleaned.replace("Local", "_");
+    }
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "unnamed".into()
+    } else {
+        trimmed.into()
+    }
 }
 
 fn parse_items(bytes: &[u8]) -> Result<Vec<IntegrationItem>, serde_json::Error> {
@@ -415,5 +460,33 @@ mod tests {
         .unwrap();
         let error = run_command(&route, "sleep 1", 20).unwrap_err();
         assert!(error.contains("timed out after 20ms"));
+    }
+
+    #[test]
+    fn collect_with_diagnostic_reports_sanitized_failures() {
+        let mut exit_fail = config();
+        exit_fail.id = "bad/id".into();
+        exit_fail.label = "/tmp/Local/daemon.sock".into();
+        exit_fail.collect = "exit 7".into();
+
+        let mut invalid_json = config();
+        invalid_json.id = "json-fail".into();
+        invalid_json.label = "Lo.sockcal".into();
+        invalid_json.collect = "printf 'not-json'".into();
+
+        let mut timed_out = config();
+        timed_out.id = "timeout-fail".into();
+        timed_out.label = "Timeout".into();
+        timed_out.collect = "sleep 1".into();
+        timed_out.collect_timeout_ms = 20;
+
+        let (entries, diagnostics) = collect_with_diagnostic(&[exit_fail, invalid_json, timed_out]);
+        assert!(entries.is_empty());
+        assert_eq!(diagnostics.len(), 3);
+        for diag in &diagnostics {
+            assert!(!diag.contains('/'), "unexpected '/' in {diag}");
+            assert!(!diag.contains(".sock"), "unexpected '.sock' in {diag}");
+            assert!(!diag.contains("Local"), "unexpected 'Local' in {diag}");
+        }
     }
 }

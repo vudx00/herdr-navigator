@@ -1,4 +1,4 @@
-use std::{collections::HashMap, env, fs, path::PathBuf};
+use std::{collections::HashMap, fs};
 
 use serde::Deserialize;
 
@@ -45,8 +45,18 @@ pub(crate) struct PickerConfig {
     pub(crate) expand_key: String,
     #[serde(default = "default_technical_details_key")]
     pub(crate) technical_details_key: String,
+    #[serde(default)]
+    pub(crate) open_in_tab_key: Option<String>,
+    #[serde(default)]
+    pub(crate) open_in_split_key: Option<String>,
+    #[serde(default)]
+    pub(crate) copy_path_key: Option<String>,
+    #[serde(default)]
+    pub(crate) rename_key: Option<String>,
     #[serde(default = "yes")]
     pub(crate) reuse_existing: bool,
+    #[serde(default)]
+    pub(crate) reuse_across_kinds: bool,
     #[serde(default = "yes")]
     pub(crate) create_missing: bool,
     #[serde(default = "default_engine")]
@@ -129,6 +139,8 @@ pub(crate) struct SourcesConfig {
     pub(crate) sessions: bool,
     #[serde(default = "yes")]
     pub(crate) herdr_plus_quick_actions: bool,
+    #[serde(default = "default_project_markers")]
+    pub(crate) project_markers: Vec<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -216,6 +228,19 @@ fn default_root_excludes() -> Vec<String> {
         .into_iter()
         .map(String::from)
         .collect()
+}
+fn default_project_markers() -> Vec<String> {
+    [
+        ".git",
+        "package.json",
+        "Cargo.toml",
+        "go.mod",
+        "pyproject.toml",
+        "flake.nix",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
 }
 fn default_root_cache_seconds() -> u64 {
     60
@@ -314,7 +339,12 @@ impl Default for PickerConfig {
             collapse_key: default_collapse_key(),
             expand_key: default_expand_key(),
             technical_details_key: default_technical_details_key(),
+            open_in_tab_key: None,
+            open_in_split_key: None,
+            copy_path_key: None,
+            rename_key: None,
             reuse_existing: true,
+            reuse_across_kinds: false,
             create_missing: true,
             engine: default_engine(),
             source_order: default_source_order(),
@@ -483,6 +513,7 @@ impl Default for SourcesConfig {
             servers: true,
             sessions: true,
             herdr_plus_quick_actions: true,
+            project_markers: default_project_markers(),
         }
     }
 }
@@ -632,9 +663,7 @@ impl Config {
 }
 
 fn herdr_ctrl_prefix() -> Option<char> {
-    let path = env::var("XDG_CONFIG_HOME")
-        .map(|root| PathBuf::from(root).join("herdr/config.toml"))
-        .unwrap_or_else(|_| crate::paths::home().join(".config/herdr/config.toml"));
+    let path = crate::paths::config_home().join("herdr/config.toml");
     let source = fs::read_to_string(path).ok()?;
     let value: toml::Value = toml::from_str(&source).ok()?;
     let prefix = value.get("keys")?.get("prefix")?.as_str()?;
@@ -1324,6 +1353,42 @@ mod tests {
         assert_eq!(
             config.sessions.entries[0].session.as_deref(),
             Some("default")
+        );
+    }
+
+    #[test]
+    fn project_markers_and_reuse_across_kinds_config_defaults() {
+        let expected_markers = vec![
+            ".git".to_string(),
+            "package.json".to_string(),
+            "Cargo.toml".to_string(),
+            "go.mod".to_string(),
+            "pyproject.toml".to_string(),
+            "flake.nix".to_string(),
+        ];
+
+        let default_cfg = Config::default();
+        assert!(!default_cfg.picker.reuse_across_kinds);
+        assert_eq!(default_cfg.sources.project_markers, expected_markers);
+
+        let empty_cfg: Config = toml::from_str("").unwrap();
+        assert!(!empty_cfg.picker.reuse_across_kinds);
+        assert_eq!(empty_cfg.sources.project_markers, expected_markers);
+
+        let custom_cfg: Config = toml::from_str(
+            r#"
+            [picker]
+            reuse_across_kinds = true
+
+            [sources]
+            project_markers = [".git", "Makefile"]
+            "#,
+        )
+        .unwrap();
+        assert!(custom_cfg.picker.reuse_across_kinds);
+        assert_eq!(
+            custom_cfg.sources.project_markers,
+            vec![".git".to_string(), "Makefile".to_string()]
         );
     }
 }

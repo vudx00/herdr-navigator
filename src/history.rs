@@ -659,8 +659,10 @@ mod tests {
     struct Temp(PathBuf);
     impl Temp {
         fn new() -> Self {
-            let path =
-                std::env::temp_dir().join(format!("navigator-history-{}", random_id().unwrap()));
+            let temp = std::env::temp_dir();
+            let base = fs::canonicalize(&temp)
+                .unwrap_or_else(|_| std::path::absolute(&temp).unwrap());
+            let path = base.join(format!("navigator-history-{}", random_id().unwrap()));
             fs::create_dir(&path).unwrap();
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
             Self(path)

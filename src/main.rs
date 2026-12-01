@@ -6,6 +6,7 @@ use std::{
 mod actions;
 mod app;
 mod config;
+mod frecency;
 mod herdr;
 mod history;
 mod integrations;
@@ -32,23 +33,194 @@ use herdr::herdr_bin;
 use theme::Theme;
 use tui::tui_loop;
 
+const USAGE_LINE: &str =
+    "usage: herdr-navigator <open|open-side|jump-back|ui [--side] [--merged]|list [--json] [--source <name>]|history list|history remove RECORD_ID>";
+
+#[derive(Debug, PartialEq, Eq)]
+enum CliCommand {
+    Help,
+    Version,
+    Open,
+    OpenSide,
+    JumpBack,
+    Ui {
+        side: bool,
+        merged: bool,
+    },
+    List {
+        json: bool,
+        source: Option<model::Source>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CliError {
+    message: String,
+    exit_code: i32,
+}
+
+fn parse_source_arg(name: &str) -> Result<model::Source, CliError> {
+    model::Source::from_config(name).ok_or_else(|| CliError {
+        message: format!(
+            "unknown source `{name}` (expected one of: workspace, project, zoxide, root, agent, server, session, quick, plugin)"
+        ),
+        exit_code: 2,
+    })
+}
+
+fn parse_args<I, S>(args: I) -> Result<CliCommand, CliError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    let Some(first) = iter.next() else {
+        return Err(CliError {
+            message: USAGE_LINE.into(),
+            exit_code: 2,
+        });
+    };
+    match first.as_ref() {
+        "--help" | "-h" | "help" => Ok(CliCommand::Help),
+        "--version" | "-V" => Ok(CliCommand::Version),
+        "open" => {
+            if let Some(extra) = iter.next() {
+                return Err(CliError {
+                    message: format!("unexpected argument `{}`\n{USAGE_LINE}", extra.as_ref()),
+                    exit_code: 2,
+                });
+            }
+            Ok(CliCommand::Open)
+        }
+        "open-side" => {
+            if let Some(extra) = iter.next() {
+                return Err(CliError {
+                    message: format!("unexpected argument `{}`\n{USAGE_LINE}", extra.as_ref()),
+                    exit_code: 2,
+                });
+            }
+            Ok(CliCommand::OpenSide)
+        }
+        "jump-back" => {
+            if let Some(extra) = iter.next() {
+                return Err(CliError {
+                    message: format!("unexpected argument `{}`\n{USAGE_LINE}", extra.as_ref()),
+                    exit_code: 2,
+                });
+            }
+            Ok(CliCommand::JumpBack)
+        }
+        "ui" => {
+            let mut side = false;
+            let mut merged = false;
+            for arg in iter {
+                match arg.as_ref() {
+                    "--side" => side = true,
+                    "--merged" => merged = true,
+                    "--help" | "-h" => return Ok(CliCommand::Help),
+                    other => {
+                        return Err(CliError {
+                            message: format!("unknown flag for `ui`: {other}\n{USAGE_LINE}"),
+                            exit_code: 2,
+                        });
+                    }
+                }
+            }
+            Ok(CliCommand::Ui { side, merged })
+        }
+        "list" => {
+            let mut json = false;
+            let mut source = None;
+            while let Some(arg) = iter.next() {
+                let arg = arg.as_ref();
+                match arg {
+                    "--json" => json = true,
+                    "--help" | "-h" => return Ok(CliCommand::Help),
+                    "--source" => {
+                        let Some(name) = iter.next() else {
+                            return Err(CliError {
+                                message: format!("missing value for `--source`\n{USAGE_LINE}"),
+                                exit_code: 2,
+                            });
+                        };
+                        source = Some(parse_source_arg(name.as_ref())?);
+                    }
+                    _ if arg.starts_with("--source=") => {
+                        let name = &arg["--source=".len()..];
+                        source = Some(parse_source_arg(name)?);
+                    }
+                    other => {
+                        return Err(CliError {
+                            message: format!("unknown flag for `list`: {other}\n{USAGE_LINE}"),
+                            exit_code: 2,
+                        });
+                    }
+                }
+            }
+            Ok(CliCommand::List { json, source })
+        }
+        _ => Err(CliError {
+            message: USAGE_LINE.into(),
+            exit_code: 2,
+        }),
+    }
+}
+
+fn print_usage() {
+    println!(
+        "\
+herdr-navigator - workspace, project, agent, and session navigator for Herdr
+
+{USAGE_LINE}
+
+Subcommands:
+  open                       Open the modal navigator picker
+  open-side                  Toggle the side navigator pane
+  jump-back                  Jump back to the previous workspace
+  ui [--side] [--merged]     Run the interactive picker UI
+  list [--json] [--source <name>]
+                             List discovered entries
+  history list               Print recorded navigation history as JSON
+  history remove RECORD_ID   Remove a navigation history record
+
+Flags:
+  -h, --help                 Show this help message and exit
+  -V, --version              Show version information and exit"
+    );
+}
+
 fn main() {
     // Maintenance must not load App/config, capture a route, or invoke Herdr.
     if env::args().nth(1).as_deref() == Some("history") {
         history_command();
         return;
     }
-    let _ = herdr::invocation();
-    match env::args().nth(1).as_deref() {
-        Some("open") => open_picker(),
-        Some("open-side") => open_side_picker(),
-        Some("jump-back") => jump_back(),
-        Some("ui") => run_ui(env::args().nth(2).as_deref() == Some("--side")),
-        Some("list") => debug_list(),
-        _ => {
-            eprintln!("usage: herdr-navigator <open|open-side|jump-back|ui|list|history list|history remove RECORD_ID>");
-            process::exit(2);
+    let command = match parse_args(env::args().skip(1)) {
+        Ok(command) => command,
+        Err(err) => {
+            eprintln!("{}", err.message);
+            process::exit(err.exit_code);
         }
+    };
+    match command {
+        CliCommand::Help => {
+            print_usage();
+            return;
+        }
+        CliCommand::Version => {
+            println!("herdr-navigator {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        _ => {}
+    }
+    let _ = herdr::invocation();
+    match command {
+        CliCommand::Open => open_picker(),
+        CliCommand::OpenSide => open_side_picker(),
+        CliCommand::JumpBack => jump_back(),
+        CliCommand::Ui { side, merged } => run_ui(side, merged),
+        CliCommand::List { json, source } => debug_list(json, source),
+        CliCommand::Help | CliCommand::Version => unreachable!(),
     }
 }
 
@@ -183,8 +355,11 @@ fn jump_back() -> ! {
     }
 }
 
-fn run_ui(persist: bool) -> ! {
-    let config = Config::load();
+fn run_ui(persist: bool, merged: bool) -> ! {
+    let mut config = Config::load();
+    if merged {
+        config.picker.presentation = config::Presentation::Merged;
+    }
     let check_updates = config.picker.check_updates;
     let theme = Theme::load(config.theme.inherit_herdr);
     let mut app = App::new(config, theme);
@@ -198,10 +373,67 @@ fn run_ui(persist: bool) -> ! {
     process::exit(0);
 }
 
-fn debug_list() {
+#[derive(serde::Serialize)]
+struct ListEntryJson<'a> {
+    source: &'a str,
+    title: &'a str,
+    subtitle: &'a str,
+    path: Option<String>,
+    status: Option<&'a str>,
+    key: String,
+}
+
+fn entry_public_key(entry: &model::Entry) -> String {
+    match entry.key() {
+        model::EntryIdentity::Machine(_) => format!("machine:{}", entry.title),
+        model::EntryIdentity::Live(target) => {
+            let kind = match target.identity().kind() {
+                model::ObjectKind::Workspace => "workspace",
+                model::ObjectKind::Tab => "tab",
+                model::ObjectKind::Pane => "pane",
+            };
+            format!("{kind}:{}", target.identity().id())
+        }
+        model::EntryIdentity::Provider {
+            provider,
+            item,
+            action,
+            ..
+        } => {
+            let (namespace, id) = provider.preference_parts();
+            format!("{namespace}:{id}:{item}:{action}")
+        }
+    }
+}
+
+fn debug_list(json: bool, source_filter: Option<model::Source>) {
     let mut app = App::new(Config::load(), Theme::load(true));
     app.refresh();
-    for e in app.entries {
+    let entries = app
+        .entries
+        .iter()
+        .filter(|e| source_filter.is_none_or(|source| e.source == source));
+    if json {
+        let rows: Vec<_> = entries
+            .map(|e| ListEntryJson {
+                source: e.source_name(),
+                title: &e.title,
+                subtitle: &e.subtitle,
+                path: e.path.as_ref().map(|p| p.text()),
+                status: e.agent.as_ref().map(|a| a.status.as_str()),
+                key: entry_public_key(e),
+            })
+            .collect();
+        match serde_json::to_string_pretty(&rows) {
+            Ok(output) => println!("{output}"),
+            Err(err) => {
+                eprintln!("failed to serialize entries: {err}");
+                process::exit(1);
+            }
+        }
+        return;
+    }
+    for e in entries {
         println!("{}\t{}\t{}", e.source_name(), e.title, e.path_text());
     }
 }
@@ -279,5 +511,89 @@ mod tests {
             side_pane_decision(&serde_json::Value::Null),
             SideDecision::Open
         ));
+    }
+
+    #[test]
+    fn parses_help_and_version_flags() {
+        for flag in ["--help", "-h", "help"] {
+            assert_eq!(parse_args([flag]), Ok(CliCommand::Help));
+        }
+        for flag in ["--version", "-V"] {
+            assert_eq!(parse_args([flag]), Ok(CliCommand::Version));
+        }
+    }
+
+    #[test]
+    fn parses_list_json_and_source_filter() {
+        assert_eq!(
+            parse_args(["list"]),
+            Ok(CliCommand::List {
+                json: false,
+                source: None,
+            })
+        );
+        assert_eq!(
+            parse_args(["list", "--json", "--source", "Agent"]),
+            Ok(CliCommand::List {
+                json: true,
+                source: Some(model::Source::Agent),
+            })
+        );
+        assert_eq!(
+            parse_args(["list", "--source=ZOXIDE", "--json"]),
+            Ok(CliCommand::List {
+                json: true,
+                source: Some(model::Source::Zoxide),
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_list_source_returns_exit_code_2() {
+        let err = parse_args(["list", "--source", "nonexistent"]).unwrap_err();
+        assert_eq!(err.exit_code, 2);
+        assert!(err.message.contains("unknown source"));
+
+        let missing = parse_args(["list", "--source"]).unwrap_err();
+        assert_eq!(missing.exit_code, 2);
+    }
+
+    #[test]
+    fn parses_ui_side_and_merged_flags() {
+        assert_eq!(
+            parse_args(["ui"]),
+            Ok(CliCommand::Ui {
+                side: false,
+                merged: false,
+            })
+        );
+        assert_eq!(
+            parse_args(["ui", "--side"]),
+            Ok(CliCommand::Ui {
+                side: true,
+                merged: false,
+            })
+        );
+        assert_eq!(
+            parse_args(["ui", "--merged"]),
+            Ok(CliCommand::Ui {
+                side: false,
+                merged: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["ui", "--side", "--merged"]),
+            Ok(CliCommand::Ui {
+                side: true,
+                merged: true,
+            })
+        );
+        assert_eq!(
+            parse_args(["ui", "--merged", "--side"]),
+            Ok(CliCommand::Ui {
+                side: true,
+                merged: true,
+            })
+        );
     }
 }

@@ -125,7 +125,7 @@ Failed activation stays in the overlay or side picker with inline error text. Th
 
 Process-owned folder/project creation and templates require the managed-plugin co-location contract and fresh action revalidation. Unknown ownership blocks them. A silent server restart at the same socket and version remains undetectable.
 
-This is not combined machine navigation or invoking-client focus. Machine rows and the native New workspace prompt remain unavailable. Merged rendering and F6/F8 remain inactive. Provider pins persist as installation-local preferences, but durable live-target marks and invoking-client jump-back remain incomplete. N07, S01 and the release gate stay open. See [the implementation plan](docs/implementation-plan.md) and [release hold](RELEASE.md#development-branch-release-hold).
+This is not combined machine navigation or invoking-client focus. Machine rows and the native New workspace prompt remain unavailable. Legacy rendering remains the default; pass `ui --merged` or set `picker.presentation = "merged"` to enable merged tree rendering and F6. Provider pins persist as installation-local preferences, but durable live-target marks and invoking-client jump-back remain incomplete. N07, S01 and the release gate stay open. See [the implementation plan](docs/implementation-plan.md) and [release hold](RELEASE.md#development-branch-release-hold).
 
 ## Keyboard workflow
 
@@ -149,16 +149,19 @@ This is not combined machine navigation or invoking-client focus. Machine rows a
 | `Ctrl-B` | Mark or unmark the selected item |
 | `Ctrl-O` | Toggle Details |
 | `Ctrl-U` | Clear the query and all filters |
-| `?` | Show active keybindings |
-| `Esc` | Close Help or Details first, leave Search, then close |
+| `F8` | Async refresh of collected sources (`picker.refresh_key`; `--side` also refreshes periodically) |
+| `?` | Show active keybindings (scrollable) |
+| `Esc` | Close Help, Details, or active modal first, leave Search, then close |
 | `Ctrl-C` | Close without activation |
+
+Mouse click and scroll work in the result list, scrollable `?` help, and scrollable `Ctrl-O` preview. Confirmation and rename prompts open as in-TUI modals.
 
 The main `Herdr Navigator` entrypoint is a modal plugin popup, so it receives
 Alt-J and Alt-K before Herdr evaluates global `focus_pane_down` and
 `focus_pane_up` bindings. The persistent `Navigator Side` entrypoint remains a
 normal split pane and therefore follows Herdr's normal host-binding precedence.
 
-Status glyphs follow Herdr's `prefix+g` visual language: `◉` blocked/attention, animated Braille spinner working, `●` idle, `✓` done, and `○` unknown. Diamond color priority is marked yellow, current accent/blue, then previous red. Selection uses `→`, and source trees use `▾`, `├─`, and `└─` markers.
+Status glyphs follow Herdr's `prefix+g` visual language: for agents, `◉` blocked/attention, animated Braille spinner working, `●` done, `✓` idle, and `○` unknown (workspaces use `●` active/done, `○` idle, and `·` unknown). Diamond color priority is marked yellow, current accent/blue, then previous red. Selection uses `→`, and source trees use `▾`, `├─`, and `└─` markers.
 
 On the initial unfiltered view, marked items precede the normal source order. No previous-workspace marker appears while qualified jump-back is unavailable.
 
@@ -166,18 +169,27 @@ Structured search narrows large result sets:
 
 ```text
 !claude          # agent name
-@idle            # agent workspace/status
+@idle            # agent workspace/status (falls back to priority sort when @ matches)
 @Dotfiles        # agent workspace label or id
 /dotfiles        # cwd/path
+~/code/app       # typed directory path (~/, ./, ../, or existing /path)
 ```
+
+Worktree branches are displayed on matching entries and indexed for search.
 
 Set `vim_mode = true` for normal-mode `j`/`k`, source keys, and `/` search. All source shortcuts can be remapped through `[picker.filter_keys]`.
 
 ## Power moves
 
+### Reuse and open directories
+
+Multi-pane `cwd` matching checks every pane in open workspaces, jumping directly to the matching pane or focusing a content pane in `--side` mode. Matching `project`, `root`, and `zoxide` rows show an `[open]` badge, and duplicate `zoxide` and `root` entries for the same directory are collapsed.
+
+By default, `picker.reuse_across_kinds = false` keeps project and directory workspaces separate. When an unrelated workspace has an unknown `cwd`, the first `Enter` warns and a second `Enter` overrides the check.
+
 ### Close an open directory
 
-Select an `open` or `agent` entry, or a `project`, `root`, or `zoxide` entry that matches an open workspace, then press `Ctrl-X`. Navigator asks for confirmation before closing the workspace and refreshing the list.
+Select an `open` entry, or a `project`, `root`, or `zoxide` entry that matches an open workspace, then press `Ctrl-X`. Navigator asks for confirmation before closing the workspace and refreshing the list.
 
 Navigator refuses to close the workspace that owns the picker; switch away first. Directories that are not open and server, session, quick-action, or plugin entries are left unchanged.
 
@@ -187,7 +199,9 @@ Provider pins survive restart and provider absence. Navigator applies them only 
 
 Live workspace and pane marks remain in memory. Transport uncertainty invalidates their observation scope. Herdr 0.9.0/protocol 22 supplies no durable server incarnation, so Navigator does not persist replayable live IDs.
 
-Navigator stores preferences in `navigation-history.json` beside a stable `navigation-history.lock` in the existing plugin config directory. `HERDR_PLUGIN_CONFIG_DIR` overrides the default `~/.config/herdr/plugins/config/herdr-navigator`. Each App freezes an absolute directory at construction. The generated provider owner identifies this installation's preference store, not a machine or client. Do not share it as machine identity. Copying the store copies preferences only.
+Navigator stores preferences in `navigation-history.json` beside a stable `navigation-history.lock` in the existing plugin config directory. `HERDR_PLUGIN_CONFIG_DIR` overrides `$XDG_CONFIG_HOME/herdr/plugins/config/herdr-navigator` (default `~/.config/herdr/plugins/config/herdr-navigator`). Each App freezes an absolute directory at construction. The generated provider owner identifies this installation's preference store, not a machine or client. Do not share it as machine identity. Copying the store copies preferences only.
+
+Bounded ranking tie-breaking data is stored separately in `frecency.json` and does not alter `navigation-history.json`.
 
 Legacy `pinned-entries.json` values remain unresolved, even if one current row matches. The old bare `jump-back-workspace` value is retained as unresolved provenance, never replayed. Both legacy files stay byte-for-byte unchanged. Re-pin a fresh row deliberately, or remove unresolved records by their stable IDs:
 
@@ -237,11 +251,13 @@ See [`examples/default-config.toml`](examples/default-config.toml) for every opt
 ```toml
 [picker]
 reuse_existing = true
+reuse_across_kinds = false
 create_missing = true
 engine = "nucleo" # nucleo | skim | simple
 source_order = ["workspace", "agent", "project", "session", "zoxide", "root", "server", "quick", "plugin"]
 source_priority_boost = 5
 agent_sort = "herdr" # herdr | priority | spaces
+refresh_key = "f8"
 preview = true
 detailed_rows = true # source-aware Herdr-style result rows
 check_updates = false # enable only when you want GitHub release checks
@@ -266,6 +282,7 @@ sessions = true
 servers = true
 zoxide = true
 roots = true
+project_markers = [".git", "package.json", "Cargo.toml", "go.mod", "pyproject.toml", "flake.nix"]
 
 [[roots]]
 path = "~/workspace"
@@ -274,6 +291,9 @@ max_depth = 3
 
 Useful config surfaces:
 
+- `picker.reuse_across_kinds` (default `false`) allows reusing an open workspace across project and directory kinds when set to `true`.
+- `picker.refresh_key` (default `"f8"`) triggers an async source refresh in the TUI.
+- `sources.project_markers` configures marker files/directories used when scanning `[[roots]]`.
 - `picker.detailed_rows` enables source-aware rows: right-aligned metadata for most sources and a full-path second line only for zoxide/root.
 - `picker.check_updates` optionally checks GitHub releases daily. F5 keeps Herdr's source/build review prompt before installation.
 - `picker.directory_template = "default.toml"` reuses that Herdr Plus project file from its `projects/` config directory. `Enter` keeps normal reuse/create behavior. `picker.directory_template_key` defaults to `alt-enter` and also accepts Ctrl forms such as `ctrl-g`; the shortcut always applies all template tabs, panes, labels, and commands using the selected directory instead of the template's `working_dir`, creating the workspace or appending fresh template tabs.
@@ -309,7 +329,7 @@ Navigator shell-quotes `{{id}}`, `{{title}}`, `{{subtitle}}`, `{{path}}`, and `{
 
 ## Requirements
 
-- Herdr `0.7.4` or newer
+- Herdr `0.7.4` or newer (Herdr `>= 0.9.0` / protocol 22 is required for exact focus mutations; `session.snapshot` is used for atomic socket inventory reads)
 - Linux or macOS
 - Optional: `zoxide` for directory history
 - Optional: Herdr Plus for project templates and Quick Actions
@@ -333,10 +353,13 @@ herdr plugin list
 herdr plugin action list --plugin herdr-navigator
 ```
 
-Inspect every collected candidate without opening the TUI:
+CLI usage and candidate inspection without opening the TUI:
 
 ```bash
-./target/release/herdr-navigator list
+./target/release/herdr-navigator --help
+./target/release/herdr-navigator --version
+./target/release/herdr-navigator list [--json] [--source <name>]
+./target/release/herdr-navigator ui [--side] [--merged]
 ```
 
 If a keybinding does nothing, verify the action ID and reload config:

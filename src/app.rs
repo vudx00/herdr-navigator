@@ -1,28 +1,36 @@
 use std::{
     collections::{HashMap, HashSet},
-    env, fs,
-    path::Path,
+    fs,
+    path::PathBuf,
     thread,
     time::{Duration, Instant},
 };
 
+#[cfg(test)]
+use std::{env, path::Path};
+
 use crate::{
     actions::{self, Prepared, ResolvedAction, Slot},
     config::Config,
+    frecency::FrecencyStore,
     herdr::{Failure, MutationOutcome, TransportError},
     history::Store,
     integrations::{command, herdr_plus, sessions},
     matcher::{Query, SearchMatcher},
     model::{
-        Entry, EntryAction, EntryIdentity, LiveIdentity, Source, WorkspaceKind, WorkspaceRef,
-        WorkspaceReuseKey,
+        Entry, EntryAction, EntryIdentity, LiveIdentity, ObjectKind, ProviderId, ServerScope,
+        Source, WorkspaceKind, WorkspaceRef, WorkspaceReuseKey,
     },
     navigation::{
         inventory::{Inventory, InventoryRead},
+        server::OrdinaryServer,
         NavigationContext,
     },
-    paths::{herdr_plus_quick_actions_dir, home},
-    sources::{collect_roots, collect_zoxide, join_inventory, JoinedInventory, PaneOrdinals},
+    paths::{config_home, herdr_plus_quick_actions_dir, home, OwnedPath},
+    sources::{
+        collect_roots_with_markers, collect_zoxide_with_diagnostic, join_inventory,
+        JoinedInventory, PaneOrdinals,
+    },
     theme::Theme,
 };
 
@@ -45,9 +53,7 @@ impl AgentSort {
     }
 
     fn from_herdr_config() -> Self {
-        let path = env::var("XDG_CONFIG_HOME")
-            .map(|xdg| Path::new(&xdg).join("herdr/config.toml"))
-            .unwrap_or_else(|_| home().join(".config/herdr/config.toml"));
+        let path = config_home().join("herdr/config.toml");
         let configured = fs::read_to_string(path)
             .ok()
             .and_then(|source| source.parse::<toml::Value>().ok())
@@ -67,15 +73,169 @@ impl AgentSort {
     }
 }
 
+/// Sendable inputs captured from `App` before running a refresh collection pass.
+#[derive(Clone)]
+pub(crate) struct RefreshInputs {
+    pub(crate) config: Config,
+    pub(crate) scope: ServerScope,
+    pub(crate) cached_roots: Option<Vec<Entry>>,
+}
+
 /// Raw output of one concurrent [`App::refresh`] collection pass.
-struct Collected {
-    inventory: Inventory,
-    projects: Vec<Entry>,
-    zoxide: Vec<Entry>,
-    roots: Vec<Entry>,
-    remotes: Vec<Entry>,
-    sessions: Vec<Entry>,
-    integrations: Vec<Entry>,
+pub(crate) struct CollectedRefresh {
+    pub(crate) inventory: Inventory,
+    pub(crate) projects: Vec<Entry>,
+    pub(crate) zoxide: Vec<Entry>,
+    pub(crate) roots: Vec<Entry>,
+    pub(crate) from_root_cache: bool,
+    pub(crate) remotes: Vec<Entry>,
+    pub(crate) sessions: Vec<Entry>,
+    pub(crate) integrations: Vec<Entry>,
+    pub(crate) diagnostics: Vec<String>,
+}
+
+pub(crate) fn sanitize_diagnostic(raw: &str) -> Option<String> {
+    let cleaned: Vec<&str> = raw
+        .split_whitespace()
+        .filter(|token| {
+            !token.contains('/')
+                && !token.contains('\\')
+                && !token.contains(".sock")
+                && !token.contains("Local")
+        })
+        .collect();
+    (!cleaned.is_empty()).then(|| cleaned.join(" "))
+}
+
+fn push_sanitized_diagnostic(
+    diagnostics: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    raw: impl AsRef<str>,
+) {
+    if let Some(clean) = sanitize_diagnostic(raw.as_ref()) {
+        if seen.insert(clean.clone()) {
+            diagnostics.push(clean);
+        }
+    }
+}
+
+pub(crate) fn collect_refresh_snapshot(
+    inputs: &RefreshInputs,
+    server: &OrdinaryServer,
+) -> CollectedRefresh {
+    let config = &inputs.config;
+    let sources = &config.sources;
+    let request_scope = &inputs.scope;
+
+    let (
+        inventory,
+        projects_res,
+        zoxide_res,
+        roots_entries,
+        remotes,
+        sessions_res,
+        integrations_res,
+    ) = thread::scope(|scope| {
+        let inventory = scope.spawn(|| {
+            let raw = server.read_inventory(sources.agents);
+            Inventory {
+                workspaces: InventoryRead::new(request_scope, Some(raw.workspaces)),
+                panes: InventoryRead::new(request_scope, Some(raw.panes)),
+                tabs: InventoryRead::new(request_scope, Some(raw.tabs)),
+                agents: InventoryRead::new(request_scope, raw.agents),
+            }
+        });
+        let projects = sources
+            .herdr_plus_projects
+            .then(|| scope.spawn(herdr_plus::collect_projects_with_diagnostic));
+        let zoxide = sources
+            .zoxide
+            .then(|| scope.spawn(collect_zoxide_with_diagnostic));
+        let roots = (sources.roots && inputs.cached_roots.is_none()).then(|| {
+            scope.spawn(|| collect_roots_with_markers(config, &sources.project_markers))
+        });
+        let remotes = sources
+            .servers
+            .then(|| scope.spawn(|| sessions::collect_remotes(config)));
+        let session_entries = sources
+            .sessions
+            .then(|| scope.spawn(|| sessions::collect_sessions_with_diagnostic(config)));
+        let integrations =
+            scope.spawn(|| command::collect_with_diagnostic(&config.integrations));
+
+        let inventory = inventory.join().unwrap_or_else(|_| {
+            let failure = || TransportError::new(Failure::Io, MutationOutcome::NotSent);
+            Inventory {
+                workspaces: InventoryRead::new(request_scope, Some(Err(failure()))),
+                panes: InventoryRead::new(request_scope, Some(Err(failure()))),
+                tabs: InventoryRead::new(request_scope, Some(Err(failure()))),
+                agents: InventoryRead::new(request_scope, Some(Err(failure()))),
+            }
+        });
+        (
+            inventory,
+            joined(projects),
+            joined(zoxide),
+            joined(roots),
+            joined(remotes),
+            joined(session_entries),
+            integrations.join().unwrap_or_default(),
+        )
+    });
+
+    let mut diagnostics = Vec::new();
+    let mut seen_diags = HashSet::new();
+    if let Some(diag) = projects_res.1 {
+        push_sanitized_diagnostic(&mut diagnostics, &mut seen_diags, diag);
+    }
+    if let Some(diag) = zoxide_res.1 {
+        push_sanitized_diagnostic(&mut diagnostics, &mut seen_diags, diag);
+    }
+    if let Some(diag) = sessions_res.1 {
+        push_sanitized_diagnostic(&mut diagnostics, &mut seen_diags, diag);
+    }
+    for diag in integrations_res.1 {
+        push_sanitized_diagnostic(&mut diagnostics, &mut seen_diags, diag);
+    }
+
+    let (roots, from_root_cache) = match &inputs.cached_roots {
+        Some(cached) => (cached.clone(), true),
+        None => (roots_entries, false),
+    };
+
+    CollectedRefresh {
+        inventory,
+        projects: projects_res.0,
+        zoxide: zoxide_res.0,
+        roots,
+        from_root_cache,
+        remotes,
+        sessions: sessions_res.0,
+        integrations: integrations_res.0,
+        diagnostics,
+    }
+}
+
+pub(crate) fn frecency_key(entry: &Entry) -> Option<String> {
+    if entry.target().is_some() {
+        return None;
+    }
+    let path = entry.path_text();
+    if !path.is_empty() {
+        return Some(format!("path:{path}"));
+    }
+    match entry.key() {
+        EntryIdentity::Provider {
+            provider,
+            item,
+            action,
+            ..
+        } => {
+            let (kind, name) = provider.preference_parts();
+            Some(format!("provider:{kind}:{name}:{item}:{action}"))
+        }
+        EntryIdentity::Machine(_) | EntryIdentity::Live(_) => None,
+    }
 }
 
 /// Disabled or panicking collectors degrade to no entries.
@@ -92,6 +252,7 @@ struct Candidate {
     field_rank: usize,
     path_len: usize,
     source_rank: usize,
+    frecency_score: u32,
     previous_pinned: bool,
     user_pinned: bool,
 }
@@ -140,6 +301,13 @@ fn best_search_match(
 }
 
 #[cfg(test)]
+fn test_temp_dir() -> std::path::PathBuf {
+    let temp = env::temp_dir();
+    fs::canonicalize(&temp)
+        .unwrap_or_else(|_| std::path::absolute(&temp).expect("absolute test directory"))
+}
+
+#[cfg(test)]
 struct TempHistory(std::path::PathBuf);
 
 #[cfg(test)]
@@ -148,7 +316,7 @@ impl TempHistory {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
 
-        let base = std::path::absolute(env::temp_dir()).expect("absolute test directory");
+        let base = test_temp_dir();
         for _ in 0..128 {
             let path = base.join(format!(
                 "navigator-test-history-{}-{}",
@@ -182,6 +350,7 @@ impl Drop for TempHistory {
 pub(crate) struct App {
     pub(crate) navigation: NavigationContext,
     history: Store,
+    pub(crate) frecency: FrecencyStore,
     prepared_actions: HashMap<(EntryIdentity, Slot), Prepared>,
     displayed_actions: Vec<DisplayedAction>,
     action_revision: u64,
@@ -189,6 +358,7 @@ pub(crate) struct App {
     pub(crate) config: Config,
     pub(crate) theme: Theme,
     pub(crate) entries: Vec<Entry>,
+    pub(crate) collector_diagnostics: Vec<String>,
     search_fields: Vec<Vec<String>>,
     root_cache: Option<(Instant, Vec<Entry>)>,
     pub(crate) inventory: Option<Inventory>,
@@ -206,6 +376,10 @@ pub(crate) struct App {
     pub(crate) update_available: Option<String>,
     pub(crate) agent_sort: AgentSort,
     pub(crate) animate_spinner: bool,
+    pub(crate) side_mode: bool,
+    pub(crate) merged_mode: bool,
+    pub(crate) merged_selected_identity: Option<EntryIdentity>,
+    pub(crate) pending_unknown_cwd_override: Option<(EntryIdentity, Slot)>,
     #[cfg(test)]
     test_history: Option<TempHistory>,
 }
@@ -239,6 +413,7 @@ impl App {
         theme: Theme,
         directory: std::path::PathBuf,
     ) -> Self {
+        let frecency = FrecencyStore::load_from(directory.join("frecency.json"));
         let history = Store::open(directory);
         if let Some(diagnostic) = history.diagnostic() {
             eprintln!("Navigator preferences unavailable: {diagnostic}");
@@ -247,6 +422,7 @@ impl App {
         Self {
             navigation: NavigationContext::new(),
             history,
+            frecency,
             prepared_actions: HashMap::new(),
             displayed_actions: Vec::new(),
             action_revision: 0,
@@ -255,6 +431,7 @@ impl App {
             config,
             theme,
             entries: vec![],
+            collector_diagnostics: vec![],
             search_fields: vec![],
             root_cache: None,
             inventory: None,
@@ -271,72 +448,58 @@ impl App {
             spinner_tick: 0,
             update_available: None,
             animate_spinner: false,
+            side_mode: false,
+            merged_mode: false,
+            merged_selected_identity: None,
+            pending_unknown_cwd_override: None,
             #[cfg(test)]
             test_history: None,
         }
     }
 
-    pub(crate) fn refresh(&mut self) {
-        let selected_key = self.selected_entry().map(|entry| entry.key().clone());
+    pub(crate) fn set_side_mode(&mut self, side_mode: bool) {
+        self.side_mode = side_mode;
+    }
+
+    pub(crate) fn set_merged_selection(&mut self, identity: Option<EntryIdentity>) {
+        self.merged_mode = true;
+        if self.merged_selected_identity != identity {
+            self.merged_selected_identity = identity;
+            self.pending_unknown_cwd_override = None;
+        }
+    }
+
+    pub(crate) fn select_row(&mut self, idx: usize) {
+        if self.selected != idx {
+            self.selected = idx;
+            self.pending_unknown_cwd_override = None;
+        }
+    }
+
+    pub(crate) fn start_refresh_inputs(&self) -> RefreshInputs {
         let cache_ttl = Duration::from_secs(self.config.picker.root_cache_seconds);
         let cached_roots = self
             .root_cache
             .as_ref()
             .filter(|(created, _)| !cache_ttl.is_zero() && created.elapsed() <= cache_ttl)
             .map(|(_, entries)| entries.clone());
+        RefreshInputs {
+            config: self.config.clone(),
+            scope: self.navigation.scope().clone(),
+            cached_roots,
+        }
+    }
 
-        // Collectors each shell out or walk the filesystem: overlap them so
-        // startup costs the slowest one, not their sum.
-        let config = &self.config;
-        let sources = &config.sources;
-        let request_scope = self.navigation.scope().clone();
-        let navigation = &self.navigation;
-        let mut collected = thread::scope(|scope| {
-            let inventory = scope.spawn(|| {
-                let server = navigation.server();
-                let workspaces = InventoryRead::new(&request_scope, Some(server.workspaces()));
-                let panes = InventoryRead::new(&request_scope, Some(server.panes()));
-                let tabs = InventoryRead::new(&request_scope, Some(server.tabs()));
-                let agents =
-                    InventoryRead::new(&request_scope, sources.agents.then(|| server.agents()));
-                Inventory {
-                    workspaces,
-                    panes,
-                    tabs,
-                    agents,
-                }
-            });
-            let projects = sources
-                .herdr_plus_projects
-                .then(|| scope.spawn(herdr_plus::collect_projects));
-            let zoxide = sources.zoxide.then(|| scope.spawn(collect_zoxide));
-            let roots = (sources.roots && cached_roots.is_none())
-                .then(|| scope.spawn(|| collect_roots(config)));
-            let remotes = sources
-                .servers
-                .then(|| scope.spawn(|| sessions::collect_remotes(config)));
-            let session_entries = sources
-                .sessions
-                .then(|| scope.spawn(|| sessions::collect_sessions(config)));
-            let integrations = scope.spawn(|| command::collect(&config.integrations));
-            Collected {
-                inventory: inventory.join().unwrap_or_else(|_| {
-                    let failure = || TransportError::new(Failure::Io, MutationOutcome::NotSent);
-                    Inventory {
-                        workspaces: InventoryRead::new(&request_scope, Some(Err(failure()))),
-                        panes: InventoryRead::new(&request_scope, Some(Err(failure()))),
-                        tabs: InventoryRead::new(&request_scope, Some(Err(failure()))),
-                        agents: InventoryRead::new(&request_scope, Some(Err(failure()))),
-                    }
-                }),
-                projects: joined(projects),
-                zoxide: joined(zoxide),
-                roots: joined(roots),
-                remotes: joined(remotes),
-                sessions: joined(session_entries),
-                integrations: integrations.join().unwrap_or_default(),
-            }
-        });
+    pub(crate) fn apply_collected_refresh(
+        &mut self,
+        expected_scope: &ServerScope,
+        mut collected: CollectedRefresh,
+    ) -> bool {
+        if self.navigation.scope() != expected_scope {
+            return false;
+        }
+        self.pending_unknown_cwd_override = None;
+        let selected_key = self.selected_entry().map(|entry| entry.key().clone());
 
         // Apply failures before conversion. A response collected in the old
         // generation must never acquire the new generation's identities.
@@ -354,13 +517,14 @@ impl App {
         );
         self.inventory = Some(collected.inventory);
         self.path_to_workspaces = self.joined_inventory.reuse.clone();
-        let root_entries = match cached_roots {
-            Some(entries) => entries,
-            None if self.config.sources.roots => {
-                self.root_cache = Some((Instant::now(), collected.roots.clone()));
-                collected.roots
-            }
-            None => Vec::new(),
+        self.collector_diagnostics = collected.diagnostics;
+        let root_entries = if collected.from_root_cache {
+            collected.roots
+        } else if self.config.sources.roots {
+            self.root_cache = Some((Instant::now(), collected.roots.clone()));
+            collected.roots
+        } else {
+            Vec::new()
         };
 
         // Conflicting provider identities remain unavailable instead of first-wins.
@@ -378,6 +542,18 @@ impl App {
         push_unique(&mut entries, &mut seen, root_entries);
         push_unique(&mut entries, &mut seen, collected.remotes);
         push_unique(&mut entries, &mut seen, collected.sessions);
+        if self.config.sources.panes {
+            push_unique(
+                &mut entries,
+                &mut seen,
+                self.joined_inventory
+                    .tabs
+                    .iter()
+                    .filter(|tab| is_named_tab(tab))
+                    .cloned()
+                    .collect(),
+            );
+        }
         push_unique(
             &mut entries,
             &mut seen,
@@ -392,12 +568,21 @@ impl App {
         self.animate_spinner = crate::tui::has_working_entry(&entries);
         self.entries = entries;
         self.prepare_actions();
+        self.collapse_zoxide_root_duplicates();
+        self.populate_open_badges();
         self.search_fields = self.entries.iter().map(Entry::search_fields).collect();
         self.project_pins();
         // Ordinary focus acknowledgements do not identify a client transition.
         self.previous_workspace_id = None;
         self.apply_filter();
         self.restore_selection(selected_key.as_ref());
+        true
+    }
+
+    pub(crate) fn refresh(&mut self) {
+        let inputs = self.start_refresh_inputs();
+        let collected = collect_refresh_snapshot(&inputs, self.navigation.server());
+        let _ = self.apply_collected_refresh(&inputs.scope, collected);
     }
 
     fn restore_selection(&mut self, selected_key: Option<&EntryIdentity>) {
@@ -416,11 +601,26 @@ impl App {
     pub(crate) fn apply_filter(&mut self) {
         let query = Query::parse(&self.query);
         let empty_query = query.plain.is_empty();
-        let agent_view =
-            query.all_agents || (self.source_filter == Some(Source::Agent) && empty_query);
-        let use_agent_priority = empty_query
-            && (agent_view || self.source_filter.is_none())
-            && self.agent_sort == AgentSort::Priority;
+        let uses_at_query =
+            query.all_agents || self.query.split_whitespace().any(|raw| raw.starts_with('@'));
+        let agent_view = (uses_at_query && empty_query)
+            || (self.source_filter == Some(Source::Agent) && empty_query);
+        let effective_agent_sort = match self
+            .config
+            .picker
+            .agent_sort
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "spaces" => AgentSort::Spaces,
+            "priority" => AgentSort::Priority,
+            _ if uses_at_query => AgentSort::Priority,
+            _ => self.agent_sort,
+        };
+        let use_agent_priority = (uses_at_query
+            || (empty_query && (agent_view || self.source_filter.is_none())))
+            && effective_agent_sort == AgentSort::Priority;
         let pin_previous = self.config.jump_back.enabled
             && self.config.jump_back.pin_previous
             && self.query.trim().is_empty()
@@ -467,6 +667,9 @@ impl App {
                 }
                 None => (bonus, 0, usize::MAX),
             };
+            let frecency_score = frecency_key(entry)
+                .map(|key| self.frecency.score(&key))
+                .unwrap_or(0);
             candidates.push(Candidate {
                 index,
                 score,
@@ -474,6 +677,7 @@ impl App {
                 field_rank,
                 path_len: entry.path_text().len(),
                 source_rank,
+                frecency_score,
                 previous_pinned: pin_previous
                     && entry.source == Source::Workspace
                     && Some(entry.key()) == self.previous_workspace_id.as_ref(),
@@ -496,6 +700,7 @@ impl App {
                     }
                 })
                 .then_with(|| a.source_rank.cmp(&b.source_rank))
+                .then_with(|| b.frecency_score.cmp(&a.frecency_score))
                 .then_with(|| {
                     if agent_view {
                         a.index.cmp(&b.index)
@@ -510,6 +715,11 @@ impl App {
         self.filtered_scores = candidates.iter().map(|c| c.score).collect();
         self.filtered = candidates.into_iter().map(|c| c.index).collect();
         self.selected = 0;
+        if self.selected_entry().map(Entry::key)
+            != self.pending_unknown_cwd_override.as_ref().map(|(id, _)| id)
+        {
+            self.pending_unknown_cwd_override = None;
+        }
     }
 
     #[cfg(test)]
@@ -520,6 +730,7 @@ impl App {
             source
         };
         self.selected = 0;
+        self.pending_unknown_cwd_override = None;
     }
 
     pub(crate) fn cycle_filter(&mut self) {
@@ -532,6 +743,7 @@ impl App {
             }
         };
         self.selected = 0;
+        self.pending_unknown_cwd_override = None;
         self.apply_filter();
     }
 
@@ -539,14 +751,25 @@ impl App {
         if !self.filtered.is_empty() {
             self.selected = (self.selected + 1).min(self.filtered.len() - 1);
         }
+        self.pending_unknown_cwd_override = None;
     }
     pub(crate) fn prev(&mut self) {
         self.selected = self.selected.saturating_sub(1);
+        self.pending_unknown_cwd_override = None;
     }
     pub(crate) fn selected_entry(&self) -> Option<&Entry> {
-        self.filtered
-            .get(self.selected)
-            .and_then(|idx| self.entries.get(*idx))
+        if self.merged_mode {
+            self.merged_selected_identity.as_ref().and_then(|id| {
+                self.entries
+                    .iter()
+                    .chain(&self.joined_inventory.tabs)
+                    .find(|e| e.key() == id)
+            })
+        } else {
+            self.filtered
+                .get(self.selected)
+                .and_then(|idx| self.entries.get(*idx))
+        }
     }
 
     fn project_pins(&mut self) {
@@ -621,24 +844,149 @@ impl App {
     }
 
     pub(crate) fn prepare_actions(&mut self) {
+        self.prepare_actions_with(&actions::Files);
+    }
+
+    pub(crate) fn prepare_actions_with(&mut self, files: &impl actions::ProcessFiles) {
         self.prepared_actions.clear();
+        let mut cache = actions::PrepareCache::with_files(files);
         for entry in &mut self.entries {
             for slot in [Slot::Primary, Slot::Template] {
                 if slot == Slot::Template && !matches!(entry.action, EntryAction::FocusOrCreateDir)
                 {
                     continue;
                 }
-                let prepared = Prepared::load(
+                let prepared = Prepared::load_cached(
                     entry,
                     slot,
                     &self.config,
                     &self.navigation,
                     None,
-                    &actions::Files,
+                    &mut cache,
                 );
                 prepared.update_project_entry(entry);
                 self.prepared_actions
                     .insert((entry.key().clone(), slot), prepared);
+            }
+        }
+    }
+
+    fn canonical_path_for_entry(&self, entry: &Entry) -> Option<String> {
+        let prepared = self
+            .prepared_actions
+            .get(&(entry.key().clone(), Slot::Primary));
+        prepared
+            .and_then(|p| p.paths.last().cloned())
+            .or_else(|| {
+                let text = entry.path_text();
+                (!text.is_empty()).then_some(text)
+            })
+    }
+
+    pub(crate) fn collapse_zoxide_root_duplicates(&mut self) {
+        let root_paths: HashSet<String> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.source == Source::Root
+                    && entry.action_conflict.is_none()
+                    && entry.template_file.is_none()
+                    && matches!(entry.action, EntryAction::FocusOrCreateDir)
+            })
+            .filter_map(|entry| self.canonical_path_for_entry(entry))
+            .collect();
+        if root_paths.is_empty() {
+            return;
+        }
+        let mut drop_keys = HashSet::new();
+        let mut collapsed_paths = HashSet::new();
+        for entry in &self.entries {
+            if entry.source == Source::Zoxide
+                && entry.action_conflict.is_none()
+                && entry.template_file.is_none()
+                && matches!(entry.action, EntryAction::FocusOrCreateDir)
+            {
+                let has_persisted_pin = self
+                    .history
+                    .key(entry, self.config.picker.directory_template.as_deref())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|key| self.history.contains(&key));
+                if has_persisted_pin {
+                    continue;
+                }
+                if let Some(path) = self.canonical_path_for_entry(entry) {
+                    if root_paths.contains(&path) {
+                        drop_keys.insert(entry.key().clone());
+                        collapsed_paths.insert(path);
+                    }
+                }
+            }
+        }
+        if !drop_keys.is_empty() {
+            if let Some(zoxide_provider) = ProviderId::new("zoxide") {
+                let merge_indices: Vec<usize> = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        entry.source == Source::Root
+                            && entry.action_conflict.is_none()
+                            && entry.template_file.is_none()
+                            && matches!(entry.action, EntryAction::FocusOrCreateDir)
+                            && self
+                                .canonical_path_for_entry(entry)
+                                .is_some_and(|path| collapsed_paths.contains(&path))
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                for idx in merge_indices {
+                    self.entries[idx]
+                        .data
+                        .provenance
+                        .insert(zoxide_provider.clone());
+                }
+            }
+            self.entries
+                .retain(|entry| !(entry.source == Source::Zoxide && drop_keys.contains(entry.key())));
+        }
+    }
+
+    pub(crate) fn populate_open_badges(&mut self) {
+        let empty = Prepared::default();
+        let observations = actions::Observations {
+            context: &self.navigation,
+            inventory: self.inventory.as_ref(),
+            joined: &self.joined_inventory,
+            reuse: &self.path_to_workspaces,
+            allow_unknown_cwd_override: false,
+            side_mode: self.side_mode,
+        };
+        for entry in &mut self.entries {
+            if matches!(
+                entry.source,
+                Source::Zoxide | Source::Root | Source::Project
+            ) {
+                let prepared = self
+                    .prepared_actions
+                    .get(&(entry.key().clone(), Slot::Primary))
+                    .unwrap_or(&empty);
+                entry.open_in = actions::matching_workspace(
+                    entry,
+                    Slot::Primary,
+                    prepared,
+                    &self.config,
+                    &observations,
+                )
+                .map(|ws| {
+                    if ws.label.is_empty() {
+                        ws.identity.id().to_owned()
+                    } else {
+                        ws.label.clone()
+                    }
+                });
+            } else {
+                entry.open_in = None;
             }
         }
     }
@@ -659,6 +1007,11 @@ impl App {
                 inventory: self.inventory.as_ref(),
                 joined: &self.joined_inventory,
                 reuse: &self.path_to_workspaces,
+                allow_unknown_cwd_override: self
+                    .pending_unknown_cwd_override
+                    .as_ref()
+                    .is_some_and(|(id, s)| id == entry.key() && *s == slot),
+                side_mode: self.side_mode,
             },
         )
     }
@@ -756,20 +1109,26 @@ impl App {
             }
         }
         for entry in &self.joined_inventory.tabs {
-            let eligible = sources.open_workspaces
-                || self.entries.iter().any(|pane| {
-                    pane.target().is_some_and(|p| {
-                        entry
-                            .target()
-                            .is_some_and(|t| p.tab() == Some(t.identity()))
-                    })
+            if !input
+                .destinations
+                .iter()
+                .any(|d| d.entry.key() == entry.key())
+            {
+                let eligible = sources.open_workspaces
+                    || self.entries.iter().any(|pane| {
+                        pane.target().is_some_and(|p| {
+                            entry
+                                .target()
+                                .is_some_and(|t| p.tab() == Some(t.identity()))
+                        })
+                    });
+                input.destinations.push(Destination {
+                    entry: entry.clone(),
+                    owner: server.clone(),
+                    eligible,
+                    action: self.resolved_action(entry, Slot::Primary),
                 });
-            input.destinations.push(Destination {
-                entry: entry.clone(),
-                owner: server.clone(),
-                eligible,
-                action: self.resolved_action(entry, Slot::Primary),
-            });
+            }
             if let Some(target) = entry.target() {
                 input
                     .naming
@@ -834,11 +1193,11 @@ impl App {
 
     fn observe_action_inventory(&mut self) {
         let scope = self.navigation.scope().clone();
-        let server = self.navigation.server();
+        let raw = self.navigation.server().read_inventory(false);
         let mut inventory = Inventory {
-            workspaces: InventoryRead::new(&scope, Some(server.workspaces())),
-            panes: InventoryRead::new(&scope, Some(server.panes())),
-            tabs: InventoryRead::new(&scope, Some(server.tabs())),
+            workspaces: InventoryRead::new(&scope, Some(raw.workspaces)),
+            panes: InventoryRead::new(&scope, Some(raw.panes)),
+            tabs: InventoryRead::new(&scope, Some(raw.tabs)),
             agents: self
                 .inventory
                 .as_ref()
@@ -901,6 +1260,7 @@ impl App {
                 .workspaces
                 .iter()
                 .chain(&self.joined_inventory.panes)
+                .chain(&self.joined_inventory.tabs)
                 .find(|row| row.key() == entry.key());
             if let Some(fresh) = fresh {
                 entry = fresh.clone();
@@ -918,7 +1278,7 @@ impl App {
         self.prepared_actions
             .insert((entry.key().clone(), retained.slot), prepared);
         let fresh = self.resolved_action(&entry, retained.slot);
-        if let Some(index) = self.filtered.get(self.selected).copied() {
+        if let Some(index) = self.entries.iter().position(|e| e.key() == entry.key()) {
             if let Some(fields) = self.search_fields.get_mut(index) {
                 *fields = entry.search_fields();
             }
@@ -980,11 +1340,28 @@ impl App {
         {
             return Err("displayed action changed; redraw before activation".into());
         }
-        let action = self.revalidate_action(&token.action)?;
+        let action = match self.revalidate_action(&token.action) {
+            Ok(action) => action,
+            Err(error) => {
+                if actions::is_unknown_cwd_veto_reason(&error) {
+                    self.pending_unknown_cwd_override =
+                        Some((token.action.identity.clone(), token.action.slot));
+                } else {
+                    self.pending_unknown_cwd_override = None;
+                }
+                return Err(error);
+            }
+        };
+        self.pending_unknown_cwd_override = None;
         self.displayed_actions.clear();
         let result = actions::dispatch(&action, &mut self.navigation);
         if let Some(inventory) = &mut self.inventory {
             inventory.discard_old_scope(self.navigation.scope());
+        }
+        if result.is_ok() {
+            if let Some(key) = self.selected_entry().and_then(frecency_key) {
+                self.frecency.record(&key);
+            }
         }
         let title = self
             .selected_entry()
@@ -1005,6 +1382,272 @@ impl App {
         }
         // Neither completion kind carries invoking-client authorization.
         result.map(|_| ())
+    }
+
+    pub(crate) fn copy_selected_path(&self) -> Result<String, String> {
+        let entry = self.selected_entry().ok_or("nothing selected")?;
+        let path = entry.path_text();
+        if path.is_empty() {
+            return Err("selected entry has no path".into());
+        }
+        crate::herdr::copy_to_clipboard(&path)?;
+        Ok(format!("Copied {path}"))
+    }
+
+    fn run_server_mutation<const N: usize>(&mut self, args: [&str; N]) -> Result<(), String> {
+        let result = self.navigation.server().run(args);
+        if let Some(failure) = self.navigation.server().take_mutation_failure() {
+            self.navigation.observe_failure(&failure);
+        }
+        result
+    }
+
+    pub(crate) fn open_selected_in_tab(&mut self) -> Result<String, String> {
+        let entry = self.selected_entry().ok_or("nothing selected")?;
+        self.navigation.require_process_server_colocation()?;
+        let path = self
+            .prepared_actions
+            .get(&(entry.key().clone(), Slot::Primary))
+            .and_then(|prepared| prepared.cwd.clone())
+            .or_else(|| {
+                entry.path.as_ref().and_then(|path| {
+                    self.navigation
+                        .process_path(path)
+                        .ok()
+                        .map(|p| self.navigation.server().process_route().absolute_path(p))
+                })
+            })
+            .ok_or("selected entry has no directory path")?;
+        let workspace_id = self
+            .navigation
+            .current_client_selection()
+            .and_then(|target| target.workspace().or(Some(target.identity())))
+            .filter(|id| id.kind() == ObjectKind::Workspace)
+            .or_else(|| self.navigation.picker_workspace())
+            .or_else(|| {
+                entry.target().and_then(|target| {
+                    target.workspace().or_else(|| {
+                        (target.identity().kind() == ObjectKind::Workspace)
+                            .then_some(target.identity())
+                    })
+                })
+            })
+            .ok_or("current workspace is unknown")?;
+        let label = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&entry.title)
+            .to_owned();
+        let dir = path.to_string_lossy().into_owned();
+        let workspace_id = workspace_id.id().to_owned();
+        self.run_server_mutation(crate::herdr::create_tab_args(&workspace_id, &dir, &label))?;
+        Ok(format!("Opened tab {label}"))
+    }
+
+    pub(crate) fn open_selected_in_split(&mut self) -> Result<String, String> {
+        if let Some(target) = self.selected_entry().and_then(|entry| entry.target()) {
+            if target.identity().kind() == ObjectKind::Pane
+                && target.identity().scope() != self.navigation.scope()
+            {
+                return Err("selected target belongs to an expired scope".into());
+            }
+        }
+        let scope = self.navigation.scope();
+        let pane_id = self
+            .selected_entry()
+            .and_then(|entry| entry.target())
+            .and_then(|target| {
+                (target.identity().kind() == ObjectKind::Pane).then_some(target.identity())
+            })
+            .or_else(|| {
+                self.navigation
+                    .current_client_selection()
+                    .and_then(|target| {
+                        (target.identity().kind() == ObjectKind::Pane).then_some(target.identity())
+                    })
+            })
+            .or_else(|| {
+                let ws_id = self.navigation.picker_workspace()?;
+                self.joined_inventory.panes.iter().find_map(|entry| {
+                    let target = entry.target()?;
+                    (target.identity().kind() == ObjectKind::Pane
+                        && target.identity().scope() == scope
+                        && target.workspace() == Some(ws_id))
+                    .then_some(target.identity())
+                })
+            })
+            .or_else(|| {
+                let focused_ws = self
+                    .joined_inventory
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.search_terms.iter().any(|term| term == "focused"))
+                    .and_then(|ws| ws.target())
+                    .map(|target| target.identity())?;
+                self.joined_inventory.panes.iter().find_map(|entry| {
+                    let target = entry.target()?;
+                    (target.identity().kind() == ObjectKind::Pane
+                        && target.identity().scope() == scope
+                        && target.workspace() == Some(focused_ws))
+                    .then_some(target.identity())
+                })
+            })
+            .ok_or("no target pane to split")?
+            .clone();
+        if pane_id.scope() != self.navigation.scope() {
+            return Err("target pane belongs to an expired scope".into());
+        }
+        self.run_server_mutation(crate::herdr::split_pane_args(pane_id.id(), "right"))?;
+        Ok(format!("Split pane {}", pane_id.id()))
+    }
+
+    pub(crate) fn rename_by_identity(
+        &mut self,
+        target: &EntryIdentity,
+        new_label: &str,
+    ) -> Result<String, String> {
+        let new_label = new_label.trim();
+        if new_label.is_empty() {
+            return Err("new label cannot be empty".into());
+        }
+        let entry = self
+            .entries
+            .iter()
+            .chain(&self.joined_inventory.tabs)
+            .find(|e| e.key() == target)
+            .ok_or("target is no longer available")?;
+        let live_target = entry
+            .target()
+            .ok_or("selected entry is not a live tab or pane")?;
+        let identity = live_target.identity();
+        if identity.scope() != self.navigation.scope() {
+            return Err("selected target belongs to an expired scope".into());
+        }
+        let args = crate::herdr::rename_target_args(identity.kind(), identity.id(), new_label)?;
+        let owned_args = [
+            args[0].to_owned(),
+            args[1].to_owned(),
+            args[2].to_owned(),
+            args[3].to_owned(),
+        ];
+        self.run_server_mutation([
+            owned_args[0].as_str(),
+            owned_args[1].as_str(),
+            owned_args[2].as_str(),
+            owned_args[3].as_str(),
+        ])?;
+        Ok(format!("Renamed to {new_label}"))
+    }
+
+    pub(crate) fn typed_directory_candidate(&self) -> Option<PathBuf> {
+        if self.navigation.require_process_server_colocation().is_err() {
+            return None;
+        }
+        let trimmed = self.query.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let candidate = if let Some(rest) = trimmed.strip_prefix("~/") {
+            home().join(rest)
+        } else if trimmed == "~" {
+            home()
+        } else if trimmed.starts_with("./") || trimmed.starts_with("../") || trimmed.starts_with('/') {
+            PathBuf::from(trimmed)
+        } else {
+            return None;
+        };
+        if std::fs::symlink_metadata(&candidate).is_ok_and(|meta| meta.is_dir())
+            || candidate.is_dir()
+        {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn open_typed_directory(&mut self) -> Result<String, String> {
+        let dir = self
+            .typed_directory_candidate()
+            .ok_or("no valid typed directory")?;
+        let label = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| dir.display().to_string());
+        let identity = EntryIdentity::provider("typed-dir", &dir.display().to_string(), "open")
+            .ok_or("typed directory identity is unavailable")?;
+        let entry = Entry::new(
+            identity,
+            crate::model::EntryData {
+                source: Source::Root,
+                title: label,
+                subtitle: dir.display().to_string(),
+                path: Some(OwnedPath::process(dir)),
+                workspace_id: None,
+                workspace_label: None,
+                agent: None,
+                project: None,
+                action: EntryAction::FocusOrCreateDir,
+                source_label: None,
+                search_terms: Vec::new(),
+                provenance: [crate::model::ProviderId::new("typed-dir").unwrap()].into(),
+            },
+        );
+        self.observe_action_inventory();
+        let prepared = Prepared::load(
+            &entry,
+            Slot::Primary,
+            &self.config,
+            &self.navigation,
+            None,
+            &actions::Files,
+        );
+        let allow_unknown_cwd_override = self
+            .pending_unknown_cwd_override
+            .as_ref()
+            .is_some_and(|(id, slot)| id == entry.key() && *slot == Slot::Primary);
+        let action = actions::resolve(
+            &entry,
+            Slot::Primary,
+            &prepared,
+            &self.config,
+            actions::Observations {
+                context: &self.navigation,
+                inventory: self.inventory.as_ref(),
+                joined: &self.joined_inventory,
+                reuse: &self.path_to_workspaces,
+                allow_unknown_cwd_override,
+                side_mode: self.side_mode,
+            },
+        );
+        if let Some(reason) = &action.unavailable {
+            if actions::is_unknown_cwd_veto_reason(reason) {
+                self.pending_unknown_cwd_override =
+                    Some((entry.key().clone(), Slot::Primary));
+            } else {
+                self.pending_unknown_cwd_override = None;
+            }
+            return Err(reason.clone());
+        }
+        self.pending_unknown_cwd_override = None;
+        let result = actions::dispatch(&action, &mut self.navigation);
+        if let Some(inventory) = &mut self.inventory {
+            inventory.discard_old_scope(self.navigation.scope());
+        }
+        result?;
+        if let Some(key) = frecency_key(&entry) {
+            self.frecency.record(&key);
+        }
+        if action.notify_success {
+            self.navigation.server().notify(
+                &format!("Opened {}", entry.title),
+                true,
+                &self.config.notifications,
+            );
+        }
+        Ok(action.description)
     }
 
     pub(crate) fn can_close_selected(&self) -> bool {
@@ -1127,12 +1770,15 @@ impl App {
                     WorkspaceReuseKey::new(self.navigation.scope().clone(), path.clone())
                 }),
             );
-        } else if let Some(key) = e
-            .path
-            .as_ref()
-            .and_then(|path| self.navigation.display_reuse_key(path).ok())
-        {
-            keys.push(key);
+        } else if let Some(path) = &e.path {
+            if let Ok(key) = self.navigation.reuse_key(path) {
+                keys.push(key);
+            }
+            if let Ok(display_key) = self.navigation.display_reuse_key(path) {
+                if !keys.contains(&display_key) {
+                    keys.push(display_key);
+                }
+            }
         }
         keys.iter()
             .filter_map(|key| self.path_to_workspaces.get(key))
@@ -1141,9 +1787,20 @@ impl App {
     }
 
     pub(crate) fn matching_project_workspace(&self, e: &Entry) -> Option<&WorkspaceRef> {
-        self.workspaces_for_entry(e).into_iter().find(|ws| {
-            ws.identity.scope() == self.navigation.scope() && ws.kind == WorkspaceKind::Project
-        })
+        let workspaces = self.workspaces_for_entry(e);
+        workspaces
+            .iter()
+            .copied()
+            .find(|ws| {
+                ws.identity.scope() == self.navigation.scope() && ws.kind == WorkspaceKind::Project
+            })
+            .or_else(|| {
+                self.config.picker.reuse_across_kinds.then(|| {
+                    workspaces
+                        .into_iter()
+                        .find(|ws| ws.identity.scope() == self.navigation.scope())
+                })?
+            })
     }
 
     pub(crate) fn matching_dir_workspace(&self, e: &Entry) -> Option<&WorkspaceRef> {
@@ -1157,7 +1814,8 @@ impl App {
             .or_else(|| {
                 workspaces.into_iter().find(|ws| {
                     ws.identity.scope() == self.navigation.scope()
-                        && ws.kind == WorkspaceKind::Unknown
+                        && (self.config.picker.reuse_across_kinds
+                            || ws.kind == WorkspaceKind::Unknown)
                 })
             })
     }
@@ -1177,6 +1835,11 @@ impl App {
                     .find(|workspace| workspace.identity.scope() == self.navigation.scope())
             })
     }
+}
+
+fn is_named_tab(entry: &Entry) -> bool {
+    let label = entry.title.trim();
+    !label.is_empty() && !label.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn agent_status_bonus(entry: &Entry) -> i64 {
@@ -1303,6 +1966,86 @@ mod tests {
     use crate::paths::OwnedPath;
     use crate::{config::Config, model::Project, theme::Theme};
 
+    #[derive(Debug)]
+    struct OrderedInventoryRunner {
+        inner: std::sync::Arc<crate::herdr::RecordingRunner>,
+        state: std::sync::Mutex<u8>,
+        cv: std::sync::Condvar,
+    }
+    impl OrderedInventoryRunner {
+        fn new(inner: std::sync::Arc<crate::herdr::RecordingRunner>) -> Self {
+            Self {
+                inner,
+                state: std::sync::Mutex::new(0),
+                cv: std::sync::Condvar::new(),
+            }
+        }
+    }
+    impl crate::herdr::CommandRunner for OrderedInventoryRunner {
+        fn run(&self, spec: &crate::herdr::CommandSpec) -> Result<Vec<u8>, TransportError> {
+            let arg = spec.args.first().and_then(|s| s.to_str());
+            let is_list = spec.args.get(1).and_then(|s| s.to_str()) == Some("list");
+            if is_list {
+                match arg {
+                    Some("workspace") => {
+                        let mut step = self.state.lock().unwrap();
+                        let res = self.inner.run(spec);
+                        *step = 1;
+                        self.cv.notify_all();
+                        return res;
+                    }
+                    Some("pane") => {
+                        let mut step = self.state.lock().unwrap();
+                        let deadline = Instant::now() + Duration::from_millis(500);
+                        while *step != 1 {
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            let (next, _) = self.cv.wait_timeout(step, rem).unwrap();
+                            step = next;
+                        }
+                        let res = self.inner.run(spec);
+                        *step = 2;
+                        self.cv.notify_all();
+                        return res;
+                    }
+                    Some("tab") => {
+                        let mut step = self.state.lock().unwrap();
+                        let deadline = Instant::now() + Duration::from_millis(500);
+                        while *step != 2 {
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            let (next, _) = self.cv.wait_timeout(step, rem).unwrap();
+                            step = next;
+                        }
+                        let res = self.inner.run(spec);
+                        *step = 3;
+                        self.cv.notify_all();
+                        return res;
+                    }
+                    Some("agent") => {
+                        let mut step = self.state.lock().unwrap();
+                        let deadline = Instant::now() + Duration::from_millis(500);
+                        while *step != 3 {
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            let (next, _) = self.cv.wait_timeout(step, rem).unwrap();
+                            step = next;
+                        }
+                        let res = self.inner.run(spec);
+                        *step = 0;
+                        self.cv.notify_all();
+                        return res;
+                    }
+                    _ => {}
+                }
+            }
+            self.inner.run(spec)
+        }
+    }
+
     #[cfg(unix)]
     fn with_recorded_herdr(exit_code: u8, check: impl FnOnce(&std::path::Path)) {
         use std::os::unix::fs::PermissionsExt;
@@ -1310,6 +2053,7 @@ mod tests {
         let _lock = crate::herdr::bin_path_lock();
         struct Stub {
             previous: Option<std::ffi::OsString>,
+            previous_socket: Option<std::ffi::OsString>,
             dir: PathBuf,
         }
         impl Drop for Stub {
@@ -1318,12 +2062,17 @@ mod tests {
                     Some(value) => env::set_var("HERDR_BIN_PATH", value),
                     None => env::remove_var("HERDR_BIN_PATH"),
                 }
+                match &self.previous_socket {
+                    Some(value) => env::set_var("HERDR_SOCKET_PATH", value),
+                    None => env::remove_var("HERDR_SOCKET_PATH"),
+                }
                 let _ = fs::remove_dir_all(&self.dir);
             }
         }
         let stub = Stub {
             previous: env::var_os("HERDR_BIN_PATH"),
-            dir: env::temp_dir().join(format!(
+            previous_socket: env::var_os("HERDR_SOCKET_PATH"),
+            dir: test_temp_dir().join(format!(
                 "n03-dispatch-{}",
                 SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1331,19 +2080,25 @@ mod tests {
                     .as_nanos()
             )),
         };
+        env::remove_var("HERDR_SOCKET_PATH");
         fs::create_dir_all(&stub.dir).unwrap();
         let log = stub.dir.join("calls");
         let executable = stub.dir.join("herdr");
+        let lock_dir = stub.dir.join("lock");
         fs::write(
             &executable,
             format!(
                 r#"#!/bin/sh
 args=$(printf '%s\n' "$@")
+while ! mkdir '{}' 2>/dev/null; do :; done
 printf 'call\n%s\n' "$args" >> '{}'
+rmdir '{}' 2>/dev/null || true
 printf '{{"id":"stub","result":{{"type":"%s_list","workspaces":[],"panes":[],"tabs":[]}}}}\n' "$1"
 exit {exit_code}
 "#,
-                log.display()
+                lock_dir.display(),
+                log.display(),
+                lock_dir.display(),
             ),
         )
         .unwrap();
@@ -1674,7 +2429,7 @@ exit {exit_code}
                 );
                 let sentinel = if fallback {
                     root.0
-                        .join("home/.config/herdr/plugins/config/herdr-navigator")
+                        .join("config/herdr/plugins/config/herdr-navigator")
                 } else {
                     root.0.join("sentinel")
                 };
@@ -2082,7 +2837,7 @@ exit {exit_code}
             let expected = if env::var_os("HERDR_PLUGIN_CONFIG_DIR").is_some() {
                 root.join("sentinel")
             } else {
-                root.join("home/.config/herdr/plugins/config/herdr-navigator")
+                root.join("config/herdr/plugins/config/herdr-navigator")
             };
             assert_eq!(directory, expected);
             assert_eq!(fs::canonicalize(&directory).unwrap(), directory);
@@ -2305,7 +3060,7 @@ exit {exit_code}
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = env::temp_dir().join(format!("herdr-mark-{suffix}"));
+        let dir = test_temp_dir().join(format!("herdr-mark-{suffix}"));
         let mut app = App::with_history(Config::default(), Theme::load(false), dir.clone());
         app.entries = vec![
             entry(Source::Root, "/alpha", "alpha"),
@@ -2907,7 +3662,7 @@ exit {exit_code}
     #[test]
     fn marks_and_jump_back_leave_legacy_state_files_untouched() {
         let _lock = crate::herdr::bin_path_lock();
-        let dir = env::temp_dir().join(format!(
+        let dir = test_temp_dir().join(format!(
             "n03-state-{}",
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -3014,6 +3769,7 @@ exit {exit_code}
         let mut route = crate::herdr::invocation();
         // Model the documented unchanged managed-plugin invocation contract.
         route.managed_plugin = true;
+        route.socket = None;
         let mut config = Config::default();
         config.sources.herdr_plus_projects = false;
         config.sources.herdr_plus_quick_actions = false;
@@ -3025,7 +3781,7 @@ exit {exit_code}
         let mut app = App::for_test(config, Theme::load(false));
         app.navigation = NavigationContext::with_server(OrdinaryServer::new(
             route,
-            Box::new(runner.clone()),
+            Box::new(OrderedInventoryRunner::new(runner.clone())),
             Limits::default(),
         ));
         let scope = app.navigation.scope().clone();
@@ -3302,7 +4058,7 @@ exit {exit_code}
         app.navigation =
             NavigationContext::with_server(crate::navigation::server::OrdinaryServer::new(
                 route,
-                Box::new(runner.clone()),
+                Box::new(OrderedInventoryRunner::new(runner.clone())),
                 crate::herdr::Limits::default(),
             ));
         (app, runner)
@@ -3486,7 +4242,7 @@ exit {exit_code}
                     directory.clone(),
                     Vec::new(),
                 ),
-                Box::new(runner.clone()),
+                Box::new(OrderedInventoryRunner::new(runner.clone())),
                 crate::herdr::Limits::default(),
             ));
         (app, runner)
@@ -3738,55 +4494,103 @@ exit {exit_code}
         assert_eq!(runner.calls.lock().unwrap().len(), 8);
     }
 
+    fn snapshot_from_lists(lists: &[serde_json::Value; 4]) -> serde_json::Value {
+        let agents = lists[3]["result"]["agents"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        serde_json::json!({
+            "type": "session_snapshot",
+            "snapshot": {
+                "version": "0.9.0",
+                "protocol": 22,
+                "workspaces": lists[0]["result"]["workspaces"],
+                "panes": lists[1]["result"]["panes"],
+                "tabs": lists[2]["result"]["tabs"],
+                "layouts": [],
+                "agents": agents,
+            }
+        })
+    }
+
     #[cfg(unix)]
     #[test]
     fn collected_panes_focus_exact_pane_ids_in_app_even_when_agents_fail_and_never_close() {
         use crate::navigation::server::tests::{snapshot, Reply, Socket};
         for optional_failure in [false, true] {
-            let socket = Socket::new(vec![
-                Reply::Result(snapshot()),
-                Reply::Result(serde_json::json!({"type":"ok"})),
-            ]);
-            let (mut app, runner) = inventory_app();
-            app.config.sources.panes = true;
-            app.config.sources.open_workspaces = false;
-            let mut route = crate::herdr::invocation();
-            route.socket = Some(socket.path.clone());
-            app.navigation =
-                NavigationContext::with_server(crate::navigation::server::OrdinaryServer::new(
-                    route,
-                    Box::new(runner.clone()),
-                    crate::herdr::Limits::default(),
-                ));
             let mut lists = crate::navigation_test_support::ordinary_lists();
             if optional_failure {
                 lists[3] = serde_json::json!({"id":"optional","error":{"code":"unsupported_method","message":"rejected"}});
             }
-            runner
-                .replies
-                .lock()
-                .unwrap()
-                .extend(lists.map(|list| Ok(serde_json::to_vec(&list).unwrap())));
-            runner.replies.lock().unwrap().extend(
-                crate::navigation_test_support::ordinary_lists()
-                    .into_iter()
-                    .take(3)
-                    .map(|list| Ok(serde_json::to_vec(&list).unwrap())),
-            );
+            let ordinary = crate::navigation_test_support::ordinary_lists();
+            let socket = if optional_failure {
+                Socket::new(vec![
+                    Reply::Result(snapshot_from_lists(&ordinary)),
+                    Reply::Result(snapshot_from_lists(&ordinary)),
+                    Reply::Result(snapshot()),
+                    Reply::Result(serde_json::json!({"type":"ok"})),
+                ])
+            } else {
+                Socket::new(vec![
+                    Reply::Result(snapshot_from_lists(&lists)),
+                    Reply::Result(snapshot_from_lists(&ordinary)),
+                    Reply::Result(snapshot()),
+                    Reply::Result(serde_json::json!({"type":"ok"})),
+                ])
+            };
+            let (mut app, runner) = inventory_app();
+            app.config.sources.panes = true;
+            app.config.sources.open_workspaces = false;
+            let mut route = crate::herdr::invocation();
+            route.socket = if optional_failure {
+                None
+            } else {
+                Some(socket.path.clone())
+            };
+            app.navigation =
+                NavigationContext::with_server(crate::navigation::server::OrdinaryServer::new(
+                    route,
+                    Box::new(OrderedInventoryRunner::new(runner.clone())),
+                    crate::herdr::Limits::default(),
+                ));
+            if optional_failure {
+                runner
+                    .replies
+                    .lock()
+                    .unwrap()
+                    .extend(lists.map(|list| Ok(serde_json::to_vec(&list).unwrap())));
+            }
             app.refresh();
             assert_eq!(app.entries.len(), 1);
             assert!(app.close_selected_workspace().is_err());
-            assert!(socket.requests.lock().unwrap().is_empty());
+            if optional_failure {
+                assert!(socket.requests.lock().unwrap().is_empty());
+                let mut route = crate::herdr::invocation();
+                route.socket = Some(socket.path.clone());
+                app.navigation =
+                    NavigationContext::with_server(crate::navigation::server::OrdinaryServer::new(
+                        route,
+                        Box::new(OrderedInventoryRunner::new(runner.clone())),
+                        crate::herdr::Limits::default(),
+                    ));
+                app.refresh();
+                app.commit_displayed_actions();
+            } else {
+                assert_eq!(socket.requests.lock().unwrap().len(), 1);
+            }
             open_displayed(&mut app).unwrap();
             let requests = socket.requests.lock().unwrap();
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[1]["method"], "pane.focus");
+            let focus_req = requests.last().unwrap();
+            assert_eq!(focus_req["method"], "pane.focus");
             assert_eq!(
-                requests[1]["params"],
+                focus_req["params"],
                 serde_json::json!({"pane_id":"w43:p1"})
             );
-            assert_ne!(requests[1]["params"]["pane_id"], "term_1");
-            assert_eq!(runner.calls.lock().unwrap().len(), 7);
+            assert_ne!(focus_req["params"]["pane_id"], "term_1");
+            assert_eq!(
+                runner.calls.lock().unwrap().len(),
+                if optional_failure { 4 } else { 0 }
+            );
             assert!(app.previous_workspace_id.is_none());
         }
     }
@@ -3795,29 +4599,23 @@ exit {exit_code}
     #[test]
     fn workspace_row_uses_raw_focus_and_failure_invalidates_retained_target() {
         use crate::navigation::server::tests::{snapshot, Reply, Socket};
-        let socket = Socket::new(vec![Reply::Result(snapshot()), Reply::WrongId]);
+        let lists = crate::navigation_test_support::ordinary_lists();
+        let socket = Socket::new(vec![
+            Reply::Result(snapshot_from_lists(&lists)),
+            Reply::Result(snapshot_from_lists(&lists)),
+            Reply::Result(snapshot()),
+            Reply::WrongId,
+        ]);
         let (mut app, runner) = inventory_app();
         let mut route = crate::herdr::invocation();
         route.socket = Some(socket.path.clone());
         app.navigation =
             NavigationContext::with_server(crate::navigation::server::OrdinaryServer::new(
                 route,
-                Box::new(runner.clone()),
+                Box::new(OrderedInventoryRunner::new(runner.clone())),
                 crate::herdr::Limits::default(),
             ));
         let scope = app.navigation.scope().clone();
-        let lists = crate::navigation_test_support::ordinary_lists();
-        runner.replies.lock().unwrap().extend(
-            lists
-                .clone()
-                .map(|list| Ok(serde_json::to_vec(&list).unwrap())),
-        );
-        runner.replies.lock().unwrap().extend(
-            lists
-                .into_iter()
-                .take(3)
-                .map(|list| Ok(serde_json::to_vec(&list).unwrap())),
-        );
         app.refresh();
         let index = app
             .entries
@@ -3834,10 +4632,10 @@ exit {exit_code}
             .unwrap_err()
             .contains("different server scope"));
         let requests = socket.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[1]["method"], "workspace.focus");
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[3]["method"], "workspace.focus");
         assert_eq!(
-            requests[1]["params"],
+            requests[3]["params"],
             serde_json::json!({"workspace_id":"w43"})
         );
         assert!(app.previous_workspace_id.is_none());
@@ -3887,15 +4685,18 @@ exit {exit_code}
         let (mut app, runner) = inventory_app();
         app.config.sources.agents = false;
         let mut route = crate::herdr::invocation();
+        let has_socket = socket.is_some();
         route.managed_plugin = true;
         route.socket = socket.or_else(|| Some("/synthetic/n06-unused.sock".into()));
         app.navigation =
             NavigationContext::with_server(crate::navigation::server::OrdinaryServer::new(
                 route,
-                Box::new(runner.clone()),
+                Box::new(OrderedInventoryRunner::new(runner.clone())),
                 crate::herdr::Limits::default(),
             ));
-        queue_action_lists(&runner, lists);
+        if !has_socket {
+            queue_action_lists(&runner, lists);
+        }
         app.refresh();
         (app, runner)
     }
@@ -3910,7 +4711,7 @@ exit {exit_code}
     #[cfg(unix)]
     #[test]
     fn displayed_reuse_changes_require_a_new_draw_and_a_new_activation() {
-        use crate::navigation::server::tests::{snapshot, Reply, Socket};
+        use crate::navigation::server::tests::{Reply, Socket};
         for (before, after) in [
             (Some(("w1", "dir: tmp")), None),
             (None, Some(("w1", "dir: tmp"))),
@@ -3918,7 +4719,10 @@ exit {exit_code}
         ] {
             let socket = after.map(|_| {
                 Socket::new(vec![
-                    Reply::Result(snapshot()),
+                    Reply::Result(snapshot_from_lists(&action_lists(before))),
+                    Reply::Result(snapshot_from_lists(&action_lists(after))),
+                    Reply::Result(snapshot_from_lists(&action_lists(after))),
+                    Reply::Result(snapshot_from_lists(&action_lists(after))),
                     Reply::Result(serde_json::json!({"type":"ok"})),
                 ])
             });
@@ -3933,29 +4737,38 @@ exit {exit_code}
             } else {
                 "Open folder"
             }));
-            queue_action_lists(&runner, &action_lists(after));
+            if socket.is_none() {
+                queue_action_lists(&runner, &action_lists(after));
+            }
             assert!(app
                 .open_selected(false)
                 .unwrap_err()
                 .contains("action changed"));
-            assert_eq!(runner.calls.lock().unwrap().len(), 6);
+            if socket.is_none() {
+                assert_eq!(runner.calls.lock().unwrap().len(), 6);
+            }
             assert_eq!(app.displayed_actions[0].revision, token.revision);
             assert!(app
                 .open_selected(false)
                 .unwrap_err()
                 .contains("action changed"));
-            assert_eq!(runner.calls.lock().unwrap().len(), 6);
+            if socket.is_none() {
+                assert_eq!(runner.calls.lock().unwrap().len(), 6);
+            }
             app.commit_displayed_actions();
             assert!(app.displayed_actions[0].revision > token.revision);
-            queue_action_lists(&runner, &action_lists(after));
+            if socket.is_none() {
+                queue_action_lists(&runner, &action_lists(after));
+            }
             if after.is_none() {
                 runner.replies.lock().unwrap().push_back(Ok(vec![]));
             }
             app.open_selected(false).unwrap();
             if let Some(socket) = socket {
                 let requests = socket.requests.lock().unwrap();
-                assert_eq!(requests[1]["method"], "workspace.focus");
-                assert_eq!(requests[1]["params"]["workspace_id"], after.unwrap().0);
+                let focus_req = requests.last().unwrap();
+                assert_eq!(focus_req["method"], "workspace.focus");
+                assert_eq!(focus_req["params"]["workspace_id"], after.unwrap().0);
             } else {
                 let calls = runner.calls.lock().unwrap();
                 assert_eq!(calls.last().unwrap().args[0], "workspace");
@@ -4056,7 +4869,7 @@ exit {exit_code}
         app.navigation =
             NavigationContext::with_server(crate::navigation::server::OrdinaryServer::new(
                 route,
-                Box::new(runner.clone()),
+                Box::new(OrderedInventoryRunner::new(runner.clone())),
                 crate::herdr::Limits::default(),
             ));
         (app, runner)
@@ -4214,6 +5027,7 @@ exit {exit_code}
             servers: false,
             sessions: true,
             herdr_plus_quick_actions: false,
+            project_markers: Vec::new(),
         };
         config.notifications.enabled = false;
         config.sessions.entries = vec![crate::config::SessionEntryConfig {
@@ -4767,7 +5581,7 @@ esac
             "disappear",
             "invalid",
         ] {
-            let dir = env::temp_dir().join(format!("n06-template-{}-{change}", std::process::id()));
+            let dir = test_temp_dir().join(format!("n06-template-{}-{change}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             let file = dir.join("project.toml");
             fs::write(&file, original).unwrap();
@@ -4815,19 +5629,13 @@ esac
         use crate::navigation::server::tests::{snapshot, Reply, Socket};
         for project in [false, true] {
             for existing in [false, true] {
-                let dir = env::temp_dir().join(format!(
+                let dir = test_temp_dir().join(format!(
                     "n06-dispatch-{}-{project}-{existing}",
                     std::process::id()
                 ));
                 fs::create_dir_all(&dir).unwrap();
                 let file = dir.join("template.toml");
                 fs::write(&file, "name='demo'\nworking_dir='/tmp'\n[[tabs]]\nname='shell'\ncommand=\"printf 'quoted startup'\"\n").unwrap();
-                let socket = existing.then(|| {
-                    Socket::new(vec![
-                        Reply::Result(snapshot()),
-                        Reply::Result(serde_json::json!({"type":"ok"})),
-                    ])
-                });
                 let lists = action_lists(existing.then_some((
                     "w1",
                     if project {
@@ -4836,6 +5644,14 @@ esac
                         "project: another"
                     },
                 )));
+                let socket = existing.then(|| {
+                    Socket::new(vec![
+                        Reply::Result(snapshot_from_lists(&lists)),
+                        Reply::Result(snapshot_from_lists(&lists)),
+                        Reply::Result(snapshot()),
+                        Reply::Result(serde_json::json!({"type":"ok"})),
+                    ])
+                });
                 let (mut app, runner) = action_app(&lists, socket.as_ref().map(|s| s.path.clone()));
                 let slot = if project {
                     Slot::Primary
@@ -4886,7 +5702,9 @@ esac
                     (false, true) => "Apply demo to workspace",
                     (false, false) => "Create template",
                 }));
-                queue_action_lists(&runner, &lists);
+                if socket.is_none() {
+                    queue_action_lists(&runner, &lists);
+                }
                 if !existing {
                     runner.replies.lock().unwrap().push_back(Ok(serde_json::to_vec(&serde_json::json!({"result":{"workspace":{"workspace_id":"created"},"root_pane":{"pane_id":"created:p1"}}})).unwrap()));
                     runner.replies.lock().unwrap().push_back(Ok(vec![])); // rename first tab
@@ -4905,7 +5723,11 @@ esac
                 }
                 app.open_selected(!project).unwrap();
                 let calls = runner.calls.lock().unwrap();
-                let mutations = &calls[6..];
+                let mutations = if socket.is_some() {
+                    &calls[..]
+                } else {
+                    &calls[6..]
+                };
                 if project && existing {
                     assert!(mutations.is_empty());
                 } else {
@@ -4924,8 +5746,9 @@ esac
                 }
                 if let Some(socket) = socket {
                     let requests = socket.requests.lock().unwrap();
-                    assert_eq!(requests[1]["method"], "workspace.focus");
-                    assert_eq!(requests[1]["params"]["workspace_id"], "w1");
+                    let focus_req = requests.last().unwrap();
+                    assert_eq!(focus_req["method"], "workspace.focus");
+                    assert_eq!(focus_req["params"]["workspace_id"], "w1");
                 }
                 fs::remove_dir_all(dir).unwrap();
             }
@@ -4934,7 +5757,7 @@ esac
 
     #[test]
     fn failed_template_mutations_stop_and_never_retry_or_destroy_partial_workspaces() {
-        let dir = env::temp_dir().join(format!("n06-partial-{}", std::process::id()));
+        let dir = test_temp_dir().join(format!("n06-partial-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("template.toml");
         fs::write(&file, "name='demo'\nworking_dir='/tmp'\n[[tabs]]\nname='shell'\ncommand='echo first'\n[[tabs]]\nname='second'\ncommand='echo second'\n").unwrap();
@@ -5152,7 +5975,7 @@ esac
     }
 
     fn preference_dir() -> std::path::PathBuf {
-        env::temp_dir().join(format!(
+        test_temp_dir().join(format!(
             "navigator-app-history-{}-{}",
             std::process::id(),
             SystemTime::now()
@@ -5289,5 +6112,687 @@ esac
         assert!(app.pinned_entries.is_empty());
         assert!(app.history.records().unwrap().is_empty());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn revalidate_finds_action_targeting_tab() {
+        let mut lists = action_lists(Some(("w1", "dir: tmp")));
+        lists[2]["result"]["tabs"][0]["label"] = "Named tab".into();
+        lists[2]["result"]["tabs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "tab_id": "w1:t2",
+                "workspace_id": "w1",
+                "number": 2,
+                "label": "2",
+                "focused": false,
+                "pane_count": 0,
+                "agent_status": "idle"
+            }));
+        let (mut app, runner) = action_app(&action_lists(None), None);
+        app.config.sources.panes = true;
+        app.config.sources.open_workspaces = false;
+        queue_action_lists(&runner, &lists);
+        app.refresh();
+
+        let tabs: Vec<_> = app
+            .entries
+            .iter()
+            .filter(|e| e.destination_kind() == crate::model::DestinationKind::Tab)
+            .collect();
+        assert_eq!(tabs.len(), 1, "only non-numeric named tabs surface in entries");
+        assert_eq!(tabs[0].title, "Named tab");
+        let picker_input = app.picker_input();
+        assert_eq!(
+            picker_input
+                .destinations
+                .iter()
+                .map(|d| d.entry.key())
+                .collect::<HashSet<_>>()
+                .len(),
+            picker_input.destinations.len(),
+            "picker_input must not duplicate surfaced tabs"
+        );
+
+        let tab_key = tabs[0].key().clone();
+        app.restore_selection(Some(&tab_key));
+        app.commit_displayed_actions();
+        let retained = app.displayed_actions[0].action.clone();
+        assert_eq!(retained.description(), "Focus tab Named tab");
+        assert!(retained.unavailable.is_none());
+
+        queue_action_lists(&runner, &lists);
+        let fresh = app.revalidate_action(&retained).unwrap();
+        assert_eq!(fresh, retained);
+        assert!(
+            matches!(&fresh.payload, actions::Payload::Focus(target) if target.identity().kind() == ObjectKind::Tab && target.identity().id() == "w1:t1")
+        );
+
+        lists[2]["result"]["tabs"][0]["label"] = "Renamed tab".into();
+        queue_action_lists(&runner, &lists);
+        assert!(app
+            .revalidate_action(&retained)
+            .unwrap_err()
+            .contains("action changed"));
+        assert_eq!(app.selected_entry().unwrap().title, "Renamed tab");
+
+        app.commit_displayed_actions();
+        let redrawn = app.displayed_actions[0].action.clone();
+        assert_eq!(redrawn.description(), "Focus tab Renamed tab");
+        queue_action_lists(&runner, &lists);
+        assert_eq!(app.revalidate_action(&redrawn).unwrap(), redrawn);
+    }
+
+    #[test]
+    fn prepare_actions_parses_template_once() {
+        use std::cell::RefCell;
+
+        struct CountingFiles {
+            reads: RefCell<Vec<PathBuf>>,
+            project_name: RefCell<String>,
+        }
+        impl actions::ProcessFiles for CountingFiles {
+            fn read(&self, path: &Path) -> Result<String, String> {
+                self.reads.borrow_mut().push(path.to_path_buf());
+                Ok(format!(
+                    "name = '{}'\nworking_dir = '/tmp'\n",
+                    self.project_name.borrow()
+                ))
+            }
+            fn canonical(&self, path: &Path) -> Option<PathBuf> {
+                Some(path.to_path_buf())
+            }
+        }
+
+        let mut config = Config::default();
+        config.picker.directory_template = Some("default.toml".into());
+        let mut app = test_app(config, Theme::load(false));
+        let mut proj_one = Entry::new(
+            EntryIdentity::provider("test", "proj-1", "open-project").unwrap(),
+            entry(Source::Project, "/tmp", "proj-1").data,
+        );
+        proj_one.action = EntryAction::OpenProject;
+        proj_one.template_file = Some(OwnedPath::process("/projects/shared.toml".into()));
+        let mut proj_two = Entry::new(
+            EntryIdentity::provider("test", "proj-2", "open-project").unwrap(),
+            entry(Source::Project, "/tmp", "proj-2").data,
+        );
+        proj_two.action = EntryAction::OpenProject;
+        proj_two.template_file = Some(OwnedPath::process("/projects/shared.toml".into()));
+
+        app.entries = vec![
+            entry(Source::Zoxide, "/dir/one", "one"),
+            entry(Source::Zoxide, "/dir/two", "two"),
+            entry(Source::Root, "/dir/three", "three"),
+            entry(Source::Root, "/dir/four", "four"),
+            proj_one,
+            proj_two,
+        ];
+
+        let files = CountingFiles {
+            reads: RefCell::new(Vec::new()),
+            project_name: RefCell::new("demo-v1".into()),
+        };
+        actions::reset_template_parse_count();
+        app.prepare_actions_with(&files);
+
+        assert_eq!(actions::template_parse_count(), 2);
+        assert_eq!(files.reads.borrow().len(), 2);
+        assert_eq!(app.entries[4].title, "demo-v1");
+        assert_eq!(app.entries[5].title, "demo-v1");
+
+        // A subsequent prepare_actions pass uses a fresh per-call cache and observes edits.
+        *files.project_name.borrow_mut() = "demo-v2".into();
+        actions::reset_template_parse_count();
+        app.prepare_actions_with(&files);
+        assert_eq!(actions::template_parse_count(), 2);
+        assert_eq!(app.entries[4].title, "demo-v2");
+    }
+
+    #[test]
+    fn canonical_memo_dedupes_paths() {
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct CanonicalCounter {
+            calls: RefCell<Vec<PathBuf>>,
+        }
+        impl actions::ProcessFiles for CanonicalCounter {
+            fn read(&self, _: &Path) -> Result<String, String> {
+                Ok("name = 'demo'\nworking_dir = '/shared/dir'\n".into())
+            }
+            fn canonical(&self, path: &Path) -> Option<PathBuf> {
+                self.calls.borrow_mut().push(path.to_path_buf());
+                if path == Path::new("/missing/dir") {
+                    None
+                } else {
+                    Some(PathBuf::from(format!("/canonical{}", path.display())))
+                }
+            }
+        }
+
+        let mut config = Config::default();
+        config.picker.directory_template = Some("default.toml".into());
+        let mut app = test_app(config, Theme::load(false));
+        let mut proj = Entry::new(
+            EntryIdentity::provider("test", "proj", "open-project").unwrap(),
+            entry(Source::Project, "/shared/dir", "proj").data,
+        );
+        proj.action = EntryAction::OpenProject;
+        proj.template_file = Some(OwnedPath::process("/projects/demo.toml".into()));
+        let second_shared = Entry::new(
+            EntryIdentity::provider("test-zoxide", "/shared/dir", "open-directory").unwrap(),
+            entry(Source::Zoxide, "/shared/dir", "shared-2").data,
+        );
+        let second_missing = Entry::new(
+            EntryIdentity::provider("test-zoxide", "/missing/dir", "open-directory").unwrap(),
+            entry(Source::Zoxide, "/missing/dir", "missing-2").data,
+        );
+
+        app.entries = vec![
+            entry(Source::Root, "/shared/dir", "shared-1"),
+            second_shared,
+            entry(Source::Root, "/missing/dir", "missing-1"),
+            second_missing,
+            entry(Source::Root, "/other/dir", "other"),
+            proj,
+        ];
+
+        let files = CanonicalCounter::default();
+        app.prepare_actions_with(&files);
+
+        assert_eq!(
+            files.calls.borrow().as_slice(),
+            [
+                PathBuf::from("/shared/dir"),
+                PathBuf::from("/missing/dir"),
+                PathBuf::from("/other/dir"),
+            ]
+        );
+        for slot in [Slot::Primary, Slot::Template] {
+            let prepared = app
+                .prepared_actions
+                .get(&(app.entries[0].key().clone(), slot))
+                .unwrap();
+            assert_eq!(prepared.paths, ["/shared/dir", "/canonical/shared/dir"]);
+        }
+    }
+
+    #[test]
+    fn at_query_falls_back_to_priority_sort() {
+        let mut app = test_app(Config::default(), Theme::load(false));
+        assert_eq!(app.config.picker.agent_sort, "herdr");
+        app.agent_sort = AgentSort::Spaces;
+        app.entries = ["idle", "working", "done", "needs attention", "blocked"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, status)| {
+                Entry::new(
+                    EntryIdentity::provider("test", &format!("agent-{index}"), "focus-agent")
+                        .unwrap(),
+                    agent_entry_with_status(status).data,
+                )
+            })
+            .collect();
+
+        let statuses = |app: &App| -> Vec<String> {
+            app.filtered
+                .iter()
+                .map(|index| app.entries[*index].agent.as_ref().unwrap().status.clone())
+                .collect()
+        };
+
+        app.query.clear();
+        app.apply_filter();
+        assert_eq!(
+            statuses(&app),
+            ["idle", "working", "done", "needs attention", "blocked"],
+            "empty query keeps resolved Spaces fallback"
+        );
+
+        for query in ["@", "@dot"] {
+            app.query = query.into();
+            app.apply_filter();
+            assert_eq!(
+                statuses(&app),
+                ["blocked", "needs attention", "done", "working", "idle"],
+                "{query} should default to priority sort when agent_sort='herdr' fell back to Spaces"
+            );
+        }
+
+        app.config.picker.agent_sort = "spaces".into();
+        for query in ["@", "@dot"] {
+            app.query = query.into();
+            app.apply_filter();
+            assert_eq!(
+                statuses(&app),
+                ["idle", "working", "done", "needs attention", "blocked"],
+                "explicit agent_sort='spaces' must still be respected for {query}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enter_on_open_dir_focuses_secondary_pane() {
+        use crate::navigation::server::tests::{snapshot, Reply, Socket};
+        let mut lists = action_lists(Some(("w1", "dir: other")));
+        lists[1]["result"]["panes"][0]["cwd"] = "/var".into();
+        let mut p2 = lists[1]["result"]["panes"][0].clone();
+        p2["pane_id"] = "w1:p2".into();
+        p2["cwd"] = "/tmp".into();
+        p2["label"] = "secondary".into();
+        lists[1]["result"]["panes"]
+            .as_array_mut()
+            .unwrap()
+            .push(p2);
+
+        let socket = Socket::new(vec![
+            Reply::Result(snapshot_from_lists(&lists)),
+            Reply::Result(snapshot_from_lists(&lists)),
+            Reply::Result(snapshot()),
+            Reply::Result(serde_json::json!({"type":"ok"})),
+        ]);
+        let (mut app, _) = action_app(&lists, Some(socket.path.clone()));
+        select_directory(&mut app);
+        let action = &app.displayed_actions[0].action;
+        assert!(action.description().starts_with("Focus pane"));
+        assert!(matches!(
+            &action.payload,
+            actions::Payload::Focus(target) if target.identity().id() == "w1:p2"
+        ));
+        app.open_selected(false).unwrap();
+        let requests = socket.requests.lock().unwrap();
+        let focus_req = requests.last().unwrap();
+        assert_eq!(focus_req["method"], "pane.focus");
+        assert_eq!(focus_req["params"]["pane_id"], "w1:p2");
+    }
+
+    #[test]
+    fn side_mode_same_workspace_focuses_content_pane() {
+        let mut lists = action_lists(Some(("w1", "dir: tmp")));
+        lists[1]["result"]["panes"][0]["pane_id"] = "w1:p_side".into();
+        lists[1]["result"]["panes"][0]["label"] = "navigator".into();
+        let mut p_content = lists[1]["result"]["panes"][0].clone();
+        p_content["pane_id"] = "w1:p_content".into();
+        p_content["label"] = "editor".into();
+        lists[1]["result"]["panes"]
+            .as_array_mut()
+            .unwrap()
+            .push(p_content);
+
+        let (mut app, _) = action_app(&lists, None);
+        app.set_side_mode(true);
+        let scope = app.navigation.scope().clone();
+        let side_target = crate::model::LiveTarget::new(
+            LiveIdentity::new(&scope, ObjectKind::Pane, "w1:p_side").unwrap(),
+            Some(LiveIdentity::new(&scope, ObjectKind::Workspace, "w1").unwrap()),
+            Some(LiveIdentity::new(&scope, ObjectKind::Tab, "w1:t1").unwrap()),
+        )
+        .unwrap();
+        app.navigation
+            .set_current_client_selection(side_target)
+            .unwrap();
+
+        // FocusWorkspace row for current workspace focuses content pane.
+        let ws_entry = app
+            .entries
+            .iter()
+            .find(|e| matches!(e.action, EntryAction::FocusWorkspace { ref id } if id == "w1"))
+            .unwrap()
+            .clone();
+        let ws_action = app.resolved_action(&ws_entry, Slot::Primary);
+        assert!(matches!(
+            &ws_action.payload,
+            actions::Payload::Focus(target) if target.identity().id() == "w1:p_content"
+        ));
+        assert_eq!(ws_action.description(), "Focus pane editor");
+
+        // FocusOrCreateDir matching current workspace also focuses content pane.
+        select_directory(&mut app);
+        let dir_action = &app.displayed_actions[0].action;
+        assert!(matches!(
+            &dir_action.payload,
+            actions::Payload::Focus(target) if target.identity().id() == "w1:p_content"
+        ));
+        assert!(dir_action.description().starts_with("Focus pane "));
+    }
+
+    #[test]
+    fn unknown_cwd_requires_second_enter_override() {
+        let mut lists = action_lists(Some(("w1", "dir: unknown")));
+        lists[1]["result"]["panes"][0]["cwd"] = serde_json::Value::Null;
+        let (mut app, runner) = action_app(&lists, None);
+        select_directory(&mut app);
+        assert!(app.displayed_actions[0]
+            .action
+            .unavailable
+            .as_deref()
+            .is_some_and(actions::is_unknown_cwd_veto_reason));
+
+        // First Enter fails closed and arms override for Slot::Primary only.
+        let err = app.open_selected(false).unwrap_err();
+        assert!(actions::is_unknown_cwd_veto_reason(&err));
+        assert_eq!(runner.calls.lock().unwrap().len(), 3);
+        assert!(matches!(
+            app.pending_unknown_cwd_override,
+            Some((_, Slot::Primary))
+        ));
+
+        // Redraw commits the updated action token before second Enter.
+        app.commit_displayed_actions();
+
+        // Second Enter revalidates live healthy inventory and creates workspace.
+        queue_action_lists(&runner, &lists);
+        runner.replies.lock().unwrap().push_back(Ok(vec![]));
+        app.open_selected(false).unwrap();
+        let calls = runner.calls.lock().unwrap();
+        assert_eq!(calls.last().unwrap().args[0], "workspace");
+        assert_eq!(calls.last().unwrap().args[1], "create");
+        assert!(app.pending_unknown_cwd_override.is_none());
+
+        // Inventory failure must never arm override.
+        let mut failed_lists = action_lists(Some(("w1", "dir: unknown")));
+        failed_lists[0] =
+            serde_json::json!({"id":"x","error":{"code":"unsupported_method","message":"no"}});
+        let (mut failed_app, _) = action_app(&failed_lists, None);
+        select_directory(&mut failed_app);
+        assert!(failed_app.open_selected(false).is_err());
+        assert!(failed_app.pending_unknown_cwd_override.is_none());
+    }
+
+    #[test]
+    fn reuse_across_kinds_when_enabled_focuses_project_workspace() {
+        let lists = action_lists(Some(("w1", "project: demo")));
+        let (mut app, _) = action_app(&lists, None);
+        select_directory(&mut app);
+        assert!(app.displayed_actions[0]
+            .action
+            .description()
+            .starts_with("Open folder"));
+
+        app.config.picker.reuse_across_kinds = true;
+        app.commit_displayed_actions();
+        assert!(app.displayed_actions[0]
+            .action
+            .description()
+            .starts_with("Focus workspace project: demo [w1]"));
+    }
+
+    #[test]
+    fn zoxide_root_duplicate_collapsed() {
+        let mut app = test_app(Config::default(), Theme::load(false));
+        let root = entry(Source::Root, "/tmp", "tmp");
+        let zoxide = Entry::new(
+            EntryIdentity::provider("zoxide", "/tmp", "open-directory").unwrap(),
+            entry(Source::Zoxide, "/tmp", "tmp-zoxide").data,
+        );
+        let unique_zoxide = Entry::new(
+            EntryIdentity::provider("zoxide", "/var", "open-directory").unwrap(),
+            entry(Source::Zoxide, "/var", "var-zoxide").data,
+        );
+        app.entries = vec![zoxide, root, unique_zoxide];
+        app.prepare_actions();
+        app.collapse_zoxide_root_duplicates();
+        assert_eq!(app.entries.len(), 2);
+        assert!(app
+            .entries
+            .iter()
+            .any(|e| e.source == Source::Root && e.path_text() == "/tmp"));
+        assert!(!app
+            .entries
+            .iter()
+            .any(|e| e.source == Source::Zoxide && e.path_text() == "/tmp"));
+        assert!(app
+            .entries
+            .iter()
+            .any(|e| e.source == Source::Zoxide && e.path_text() == "/var"));
+    }
+
+    #[test]
+    fn open_badge_set_for_matching_workspace() {
+        let lists = action_lists(Some(("w1", "dir: tmp")));
+        let (mut app, _) = action_app(&lists, None);
+        let matching_root = entry(Source::Root, "/tmp", "tmp");
+        let non_matching_zoxide = entry(Source::Zoxide, "/var", "var");
+        app.entries = vec![matching_root, non_matching_zoxide];
+        app.prepare_actions();
+        app.populate_open_badges();
+        assert_eq!(app.entries[0].open_in.as_deref(), Some("dir: tmp"));
+        assert_eq!(app.entries[1].open_in, None);
+    }
+
+    #[test]
+    fn worktree_branch_is_searchable() {
+        use crate::navigation::inventory::{
+            AgentStatus, Inventory, InventoryRead, PaneRecord, TabRecord, WorkspaceRecord,
+        };
+        let mut app = test_app(Config::default(), Theme::load(false));
+        let scope = app.navigation.scope().clone();
+        let inventory = Inventory {
+            workspaces: InventoryRead::new(
+                &scope,
+                Some(Ok(vec![WorkspaceRecord {
+                    workspace_id: "w1".into(),
+                    label: "repo".into(),
+                    focused: false,
+                    tab_count: 1,
+                    pane_count: 1,
+                    agent_status: AgentStatus::Idle,
+                    worktree: Some(serde_json::json!({ "branch": "feat/cool-branch" })),
+                }])),
+            ),
+            tabs: InventoryRead::new(
+                &scope,
+                Some(Ok(vec![TabRecord {
+                    tab_id: "w1:t1".into(),
+                    workspace_id: "w1".into(),
+                    label: "1".into(),
+                }])),
+            ),
+            panes: InventoryRead::new(
+                &scope,
+                Some(Ok(vec![PaneRecord {
+                    pane_id: "w1:p1".into(),
+                    workspace_id: "w1".into(),
+                    tab_id: "w1:t1".into(),
+                    terminal_id: "t1".into(),
+                    label: None,
+                    title: None,
+                    terminal_title: None,
+                    terminal_title_stripped: None,
+                    cwd: Some("/tmp".into()),
+                    foreground_cwd: None,
+                    revision: 1,
+                }])),
+            ),
+            agents: InventoryRead::new(&scope, None),
+        };
+        let joined = join_inventory(&inventory, &app.navigation, &mut app.pane_ordinals, &[]);
+        assert_eq!(
+            joined.workspaces[0].worktree.as_deref(),
+            Some("feat/cool-branch")
+        );
+        app.entries = joined.workspaces;
+        app.search_fields = app.entries.iter().map(Entry::search_fields).collect();
+        app.query = "cool-branch".into();
+        app.apply_filter();
+        assert_eq!(app.filtered.len(), 1);
+        assert_eq!(app.entries[app.filtered[0]].title, "repo");
+    }
+
+    #[test]
+    fn collector_errors_are_sanitized() {
+        let mut diagnostics = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in [
+            "failed at /Users/alice/.local/share/herdr.sock",
+            "Local socket /tmp/herdr.sock error",
+            "Local socket /tmp/herdr.sock error",
+            "  ",
+        ] {
+            push_sanitized_diagnostic(&mut diagnostics, &mut seen, raw);
+        }
+        assert_eq!(diagnostics.len(), 2);
+        for diag in &diagnostics {
+            assert!(!diag.contains("alice"), "diagnostic leaked username: {diag}");
+            assert!(!diag.contains('/'), "diagnostic leaked slash: {diag}");
+            assert!(!diag.contains('\\'), "diagnostic leaked backslash: {diag}");
+            assert!(!diag.contains(".sock"), "diagnostic leaked .sock: {diag}");
+            assert!(!diag.contains("Local"), "diagnostic leaked Local: {diag}");
+        }
+
+        let mut app = test_app(Config::default(), Theme::load(false));
+        let inputs = app.start_refresh_inputs();
+        let mut collected = CollectedRefresh {
+            inventory: Inventory {
+                workspaces: InventoryRead::new(&inputs.scope, None),
+                panes: InventoryRead::new(&inputs.scope, None),
+                tabs: InventoryRead::new(&inputs.scope, None),
+                agents: InventoryRead::new(&inputs.scope, None),
+            },
+            projects: vec![],
+            zoxide: vec![],
+            roots: vec![],
+            from_root_cache: false,
+            remotes: vec![],
+            sessions: vec![],
+            integrations: vec![],
+            diagnostics,
+        };
+        assert!(app.apply_collected_refresh(&inputs.scope, collected));
+        assert_eq!(app.collector_diagnostics.len(), 2);
+        collected = CollectedRefresh {
+            inventory: Inventory {
+                workspaces: InventoryRead::new(&inputs.scope, None),
+                panes: InventoryRead::new(&inputs.scope, None),
+                tabs: InventoryRead::new(&inputs.scope, None),
+                agents: InventoryRead::new(&inputs.scope, None),
+            },
+            projects: vec![],
+            zoxide: vec![],
+            roots: vec![],
+            from_root_cache: false,
+            remotes: vec![],
+            sessions: vec![],
+            integrations: vec![],
+            diagnostics: vec!["clean warning".into()],
+        };
+        assert!(app.apply_collected_refresh(&inputs.scope, collected));
+        assert_eq!(app.collector_diagnostics, vec!["clean warning".to_string()]);
+    }
+
+    #[test]
+    fn scope_change_discards_collected_refresh() {
+        fn assert_send<T: Send>() {}
+        assert_send::<RefreshInputs>();
+        assert_send::<CollectedRefresh>();
+
+        let mut app = test_app(Config::default(), Theme::load(false));
+        let sentinel = entry(Source::Root, "/tmp/keep-me", "keep-me");
+        app.entries = vec![sentinel.clone()];
+        app.apply_filter();
+
+        let inputs = app.start_refresh_inputs();
+        let expected_scope = inputs.scope.clone();
+        let collected = CollectedRefresh {
+            inventory: Inventory {
+                workspaces: InventoryRead::new(&expected_scope, None),
+                panes: InventoryRead::new(&expected_scope, None),
+                tabs: InventoryRead::new(&expected_scope, None),
+                agents: InventoryRead::new(&expected_scope, None),
+            },
+            projects: vec![],
+            zoxide: vec![],
+            roots: vec![entry(Source::Root, "/tmp/stale-new", "stale-new")],
+            from_root_cache: false,
+            remotes: vec![],
+            sessions: vec![],
+            integrations: vec![],
+            diagnostics: vec!["stale warning".into()],
+        };
+
+        // Simulate scope rotation while the background refresh was in flight.
+        app.navigation.invalidate_scope();
+
+        assert!(!app.apply_collected_refresh(&expected_scope, collected));
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.entries[0].title, "keep-me");
+        assert!(app.collector_diagnostics.is_empty());
+    }
+
+    #[test]
+    fn frecency_never_reorders_across_match_class() {
+        let mut app = test_app(Config::default(), Theme::load(false));
+        let exact = entry(Source::Root, "/tmp/alpha", "alpha");
+        let prefix = entry(Source::Root, "/tmp/alpha-beta", "alpha-beta");
+        let substring = entry(Source::Root, "/tmp/my-alpha", "my-alpha");
+
+        // Boost the weaker match classes heavily in frecency.
+        for _ in 0..20 {
+            app.frecency.record(&frecency_key(&substring).unwrap());
+            app.frecency.record(&frecency_key(&prefix).unwrap());
+        }
+
+        app.entries = vec![substring.clone(), prefix.clone(), exact.clone()];
+        app.query = "alpha".into();
+        app.apply_filter();
+
+        let titles: Vec<&str> = app
+            .filtered
+            .iter()
+            .map(|&idx| app.entries[idx].title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["alpha", "alpha-beta", "my-alpha"]);
+
+        // Within the exact same match class & tie-break level, frecency breaks ties.
+        let dir_a = entry(Source::Root, "/tmp/proj-a", "proj-a");
+        let dir_b = entry(Source::Root, "/tmp/proj-b", "proj-b");
+        app.frecency.record(&frecency_key(&dir_b).unwrap());
+        app.entries = vec![dir_a, dir_b];
+        app.query = "proj".into();
+        app.apply_filter();
+        let tied_titles: Vec<&str> = app
+            .filtered
+            .iter()
+            .map(|&idx| app.entries[idx].title.as_str())
+            .collect();
+        assert_eq!(tied_titles, vec!["proj-b", "proj-a"]);
+    }
+
+    #[test]
+    fn slash_filter_not_hijacked() {
+        let mut app = test_app(Config::default(), Theme::load(false));
+        app.query = "/definitely-nonexistent-navigator-path-xyz".into();
+        assert_eq!(app.typed_directory_candidate(), None);
+
+        app.query = "/path".into();
+        assert_eq!(app.typed_directory_candidate(), None);
+    }
+
+    #[test]
+    fn typed_existing_dir_offers_open() {
+        let temp = TempHistory::new();
+        let mut app = test_app(Config::default(), Theme::load(false));
+        app.query = temp.0.display().to_string();
+        assert_eq!(app.typed_directory_candidate(), Some(temp.0.clone()));
+
+        // Without process/server colocation, typed directory opening is disabled.
+        app.navigation = NavigationContext::unmanaged();
+        assert_eq!(app.typed_directory_candidate(), None);
+    }
+
+    #[test]
+    fn ctrl_x_rejects_directory_rows() {
+        let mut app = test_app(Config::default(), Theme::load(false));
+        let dir = entry(Source::Root, "/tmp/unopened-dir", "unopened-dir");
+        app.entries = vec![dir];
+        app.apply_filter();
+        app.commit_displayed_actions();
+
+        assert!(!app.can_close_selected());
+        let err = app.retain_close_action().unwrap_err();
+        assert_eq!(err, "no open workspace for selected item");
     }
 }

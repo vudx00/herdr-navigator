@@ -34,6 +34,78 @@ pub(crate) fn run_herdr<const N: usize>(args: [&str; N]) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+pub(crate) fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    #[cfg(target_os = "macos")]
+    let commands: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(not(target_os = "macos"))]
+    let commands: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+
+    for (program, args) in commands {
+        let Ok(mut child) = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+
+        let wrote = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+        let exited = child.wait().is_ok_and(|status| status.success());
+        if wrote && exited {
+            return Ok(());
+        }
+    }
+
+    Err("clipboard copy failed".into())
+}
+
+pub(crate) fn create_tab_args<'a>(
+    workspace_id: &'a str,
+    dir: &'a str,
+    label: &'a str,
+) -> [&'a str; 8] {
+    [
+        "tab",
+        "create",
+        "--workspace",
+        workspace_id,
+        "--cwd",
+        dir,
+        "--label",
+        label,
+    ]
+}
+
+pub(crate) fn split_pane_args<'a>(pane_id: &'a str, direction: &'a str) -> [&'a str; 5] {
+    ["pane", "split", pane_id, "--direction", direction]
+}
+
+pub(crate) fn rename_target_args<'a>(
+    kind: crate::model::ObjectKind,
+    id: &'a str,
+    new_label: &'a str,
+) -> Result<[&'a str; 4], String> {
+    let subcommand = match kind {
+        crate::model::ObjectKind::Tab => "tab",
+        crate::model::ObjectKind::Pane => "pane",
+        crate::model::ObjectKind::Workspace => {
+            return Err("Herdr CLI does not support renaming workspaces".into());
+        }
+    };
+    Ok([subcommand, "rename", id, new_label])
+}
+
 pub(crate) fn notify_done(body: &str, config: &NotificationsConfig) {
     notify(body, "done", config);
 }
@@ -146,6 +218,38 @@ mod tests {
             notification_audio(&custom, "done"),
             ("none", Some("~/sounds/navigator.wav"))
         );
+    }
+
+    #[test]
+    fn secondary_cli_helpers_build_exact_arguments_and_reject_workspace_rename() {
+        assert_eq!(
+            create_tab_args("ws-1", "/tmp/work", "editor"),
+            [
+                "tab",
+                "create",
+                "--workspace",
+                "ws-1",
+                "--cwd",
+                "/tmp/work",
+                "--label",
+                "editor",
+            ]
+        );
+        assert_eq!(
+            split_pane_args("pane-1", "right"),
+            ["pane", "split", "pane-1", "--direction", "right"]
+        );
+        assert_eq!(
+            rename_target_args(crate::model::ObjectKind::Tab, "tab-1", "logs").unwrap(),
+            ["tab", "rename", "tab-1", "logs"]
+        );
+        assert_eq!(
+            rename_target_args(crate::model::ObjectKind::Pane, "pane-2", "shell").unwrap(),
+            ["pane", "rename", "pane-2", "shell"]
+        );
+        let err = rename_target_args(crate::model::ObjectKind::Workspace, "ws-1", "nope")
+            .unwrap_err();
+        assert_eq!(err, "Herdr CLI does not support renaming workspaces");
     }
 }
 

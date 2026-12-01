@@ -25,7 +25,7 @@ impl AgentStatus {
         }
     }
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct WorkspaceRecord {
     pub(crate) workspace_id: String,
     pub(crate) label: String,
@@ -33,8 +33,10 @@ pub(crate) struct WorkspaceRecord {
     pub(crate) tab_count: u64,
     pub(crate) pane_count: u64,
     pub(crate) agent_status: AgentStatus,
+    #[serde(default)]
+    pub(crate) worktree: Option<serde_json::Value>,
 }
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct TabRecord {
     pub(crate) tab_id: String,
     pub(crate) workspace_id: String,
@@ -150,6 +152,16 @@ impl<T> InventoryRead<T> {
         }
     }
 }
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct RawInventory {
+    pub(crate) workspaces: Result<Vec<WorkspaceRecord>, TransportError>,
+    pub(crate) tabs: Result<Vec<TabRecord>, TransportError>,
+    pub(crate) panes: Result<Vec<PaneRecord>, TransportError>,
+    pub(crate) agents: Option<Result<Vec<AgentRecord>, TransportError>>,
+    pub(crate) from_snapshot: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Inventory {
     pub(crate) workspaces: InventoryRead<WorkspaceRecord>,
@@ -182,5 +194,74 @@ impl Inventory {
             self.panes.description("panes"),
             self.agents.description("agents"),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_without_worktree_deserializes() {
+        let json = r#"{
+            "active_tab_id": "w41:t1",
+            "agent_status": "unknown",
+            "focused": false,
+            "label": "~",
+            "number": 1,
+            "pane_count": 1,
+            "tab_count": 1,
+            "workspace_id": "w41"
+        }"#;
+        let record: WorkspaceRecord = serde_json::from_str(json).unwrap();
+        assert_eq!(record.workspace_id, "w41");
+        assert_eq!(record.label, "~");
+        assert!(!record.focused);
+        assert_eq!(record.tab_count, 1);
+        assert_eq!(record.pane_count, 1);
+        assert_eq!(record.agent_status, AgentStatus::Unknown);
+        assert!(record.worktree.is_none());
+    }
+
+    #[test]
+    fn workspace_with_worktree_deserializes() {
+        let json = r#"{
+            "active_tab_id": "w43:t1",
+            "agent_status": "working",
+            "focused": true,
+            "label": "dir: picker",
+            "number": 3,
+            "pane_count": 2,
+            "tab_count": 1,
+            "workspace_id": "w43",
+            "worktree": {
+                "branch": "feat/lane-a",
+                "repo_root": "/tmp/repo"
+            }
+        }"#;
+        let record: WorkspaceRecord = serde_json::from_str(json).unwrap();
+        assert_eq!(record.workspace_id, "w43");
+        assert_eq!(record.agent_status, AgentStatus::Working);
+        assert_eq!(
+            record.worktree,
+            Some(serde_json::json!({
+                "branch": "feat/lane-a",
+                "repo_root": "/tmp/repo"
+            }))
+        );
+
+        let null_json = r#"{
+            "active_tab_id": "w44:t1",
+            "agent_status": "idle",
+            "focused": false,
+            "label": "main",
+            "number": 4,
+            "pane_count": 1,
+            "tab_count": 1,
+            "workspace_id": "w44",
+            "worktree": null
+        }"#;
+        let null_record: WorkspaceRecord = serde_json::from_str(null_json).unwrap();
+        assert!(null_record.worktree.is_none());
     }
 }

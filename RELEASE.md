@@ -12,7 +12,7 @@ workspace history. Jump-back and durable live-target replay remain disabled.
 The fake-terminal suite checks failure recovery, exact dispatch and independent
 cleanup attempts. It does not qualify live terminal behavior, macOS compilation
 or runtime, or native/client handoff. Independent final review is still required.
-Herdr 0.9.0/protocol 22 cannot detect a silent restart at the same socket/version.
+Herdr protocol 22 (>= 0.9.0) cannot detect a silent restart at the same socket/version.
 
 Process-owned creation and templates require managed-plugin co-location and
 fresh revalidation. Machine New workspace remains unavailable. No version bump,

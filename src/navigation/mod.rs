@@ -1,6 +1,9 @@
 pub(crate) mod inventory;
 pub(crate) mod server;
 
+#[allow(unused_imports)]
+pub(crate) use inventory::RawInventory;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::model::{LiveIdentity, LiveTarget, ObjectKind, ServerScope, WorkspaceReuseKey};

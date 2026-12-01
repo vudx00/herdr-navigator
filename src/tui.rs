@@ -1,11 +1,14 @@
 use std::{
     io,
     sync::mpsc::{Receiver, TryRecvError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossterm::{
-    event::{self, Event, KeyEvent, KeyEventKind},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEventKind,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -30,6 +33,46 @@ use crate::{
     theme::Theme,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConfirmKind {
+    CloseWorkspace,
+    Update(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TuiModal {
+    Confirm {
+        kind: ConfirmKind,
+        prompt: String,
+    },
+    Rename {
+        target: crate::model::EntryIdentity,
+        prompt: String,
+        input: String,
+        cursor: usize,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+struct HitRegions {
+    list: Rect,
+    preview: Rect,
+    row_entries: Vec<Option<usize>>,
+    merged_rows: Vec<crate::picker::RowId>,
+    merged_flat: bool,
+}
+
+#[derive(Default)]
+struct UiState {
+    modal: Option<TuiModal>,
+    help_scroll: u16,
+    help_max_scroll: u16,
+    preview_scroll: u16,
+    preview_max_scroll: u16,
+    preview_key: Option<crate::model::EntryIdentity>,
+    hits: HitRegions,
+}
+
 // All terminal acquisition happens inside the guard, including partial setup.
 trait TerminalInput {
     fn raw(&mut self, enabled: bool) -> io::Result<()>;
@@ -37,10 +80,19 @@ trait TerminalInput {
     fn cursor(&mut self) -> io::Result<()>;
     fn initialize(&mut self) -> io::Result<()>;
     fn clear(&mut self) -> io::Result<()>;
-    fn draw(&mut self, app: &App, input: &Descriptor, status: Option<&str>) -> io::Result<()>;
+    fn draw(
+        &mut self,
+        app: &App,
+        input: &Descriptor,
+        status: Option<&str>,
+        ui: &mut UiState,
+        merged: Option<(&crate::picker::PickerInput, &crate::picker::PickerState)>,
+    ) -> io::Result<()>;
     fn poll(&mut self, timeout: Duration) -> io::Result<bool>;
     fn read(&mut self) -> io::Result<Event>;
-    fn confirm(&mut self, prompt: &str) -> io::Result<bool>;
+    fn poll_in_persist(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Default)]
@@ -56,6 +108,23 @@ impl Console {
     }
 }
 
+fn install_panic_restore_hook() {
+    static INSTALLED: std::sync::Once = std::sync::Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = disable_raw_mode();
+            let _ = execute!(
+                io::stdout(),
+                DisableMouseCapture,
+                LeaveAlternateScreen,
+                crossterm::cursor::Show
+            );
+            previous(info);
+        }));
+    });
+}
+
 impl TerminalInput for Console {
     fn raw(&mut self, enabled: bool) -> io::Result<()> {
         if enabled {
@@ -66,24 +135,32 @@ impl TerminalInput for Console {
     }
     fn alternate(&mut self, enabled: bool) -> io::Result<()> {
         if enabled {
-            execute!(io::stdout(), EnterAlternateScreen)
+            execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)
         } else {
-            execute!(io::stdout(), LeaveAlternateScreen)
+            execute!(io::stdout(), DisableMouseCapture, LeaveAlternateScreen)
         }
     }
     fn cursor(&mut self) -> io::Result<()> {
         execute!(io::stdout(), crossterm::cursor::Show)
     }
     fn initialize(&mut self) -> io::Result<()> {
+        install_panic_restore_hook();
         self.terminal = Some(Terminal::new(CrosstermBackend::new(io::stdout()))?);
         Ok(())
     }
     fn clear(&mut self) -> io::Result<()> {
         self.terminal()?.clear()
     }
-    fn draw(&mut self, app: &App, input: &Descriptor, status: Option<&str>) -> io::Result<()> {
+    fn draw(
+        &mut self,
+        app: &App,
+        input: &Descriptor,
+        status: Option<&str>,
+        ui: &mut UiState,
+        merged: Option<(&crate::picker::PickerInput, &crate::picker::PickerState)>,
+    ) -> io::Result<()> {
         self.terminal()?
-            .draw(|frame| draw_with_status(frame, app, input, status))?;
+            .draw(|frame| draw_frame(frame, app, input, status, ui, merged))?;
         Ok(())
     }
     fn poll(&mut self, timeout: Duration) -> io::Result<bool> {
@@ -91,9 +168,6 @@ impl TerminalInput for Console {
     }
     fn read(&mut self) -> io::Result<Event> {
         event::read()
-    }
-    fn confirm(&mut self, prompt: &str) -> io::Result<bool> {
-        confirm(prompt)
     }
 }
 
@@ -160,8 +234,6 @@ fn run_terminal(
 
 struct TuiInputSession {
     state: InputState,
-    // The production renderer is still legacy. N11 may populate this only after
-    // merged rendering and client capability gates exist.
     merged: Option<(crate::picker::PickerInput, crate::picker::PickerState)>,
 }
 
@@ -173,8 +245,306 @@ impl TuiInputSession {
         }
     }
 
+    fn for_app(app: &App) -> Self {
+        if app.config.picker.presentation == crate::config::Presentation::Merged {
+            let picker_input = app.picker_input();
+            let picker_state = crate::picker::PickerState::new(&picker_input);
+            Self {
+                state: InputState::merged(&app.config.picker, &app.query),
+                merged: Some((picker_input, picker_state)),
+            }
+        } else {
+            Self::legacy(app)
+        }
+    }
+
+    fn sync_merged(&mut self, app: &mut App) {
+        if let Some((picker_input, picker_state)) = self.merged.as_mut() {
+            let old_headings: std::collections::HashSet<crate::picker::RowId> = picker_input
+                .headings
+                .iter()
+                .map(|h| {
+                    h.machine.clone().map_or_else(
+                        || crate::picker::RowId::Heading(h.owner.clone()),
+                        crate::picker::RowId::Destination,
+                    )
+                })
+                .collect();
+            let next = app.picker_input();
+            for heading in &next.headings {
+                let id = heading.machine.clone().map_or_else(
+                    || crate::picker::RowId::Heading(heading.owner.clone()),
+                    crate::picker::RowId::Destination,
+                );
+                if !old_headings.contains(&id) {
+                    picker_state.expanded.insert(id);
+                }
+            }
+            *picker_input = next;
+        }
+        self.sync_selection(app);
+    }
+
+    fn sync_selection(&self, app: &mut App) {
+        if let Some((picker_input, picker_state)) = &self.merged {
+            let projection = app.picker_projection(picker_input, picker_state);
+            let selected = projection
+                .selection
+                .as_ref()
+                .and_then(|id| {
+                    projection
+                        .rows
+                        .iter()
+                        .find(|row| &row.id == id)
+                        .and_then(|row| row.destination)
+                })
+                .map(|dest| dest.entry.key().clone());
+            app.set_merged_selection(selected);
+        }
+    }
+
     fn descriptor(&self) -> Descriptor {
         self.state.descriptor()
+    }
+}
+
+fn spawn_refresh(
+    app: &App,
+    generation: u64,
+) -> Receiver<(u64, crate::model::ServerScope, crate::app::CollectedRefresh)> {
+    let inputs = app.start_refresh_inputs();
+    let route = app.navigation.server().process_route().clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let server = crate::navigation::server::OrdinaryServer::new(
+            route,
+            Box::new(crate::herdr::ProcessRunner),
+            crate::herdr::Limits::default(),
+        );
+        let collected = crate::app::collect_refresh_snapshot(&inputs, &server);
+        let _ = tx.send((generation, inputs.scope, collected));
+    });
+    rx
+}
+
+enum RefreshPoll {
+    Idle,
+    Applied,
+    Stale,
+    Disconnected,
+}
+
+fn invalidate_in_flight_refresh(
+    refresh_generation: &mut u64,
+    refresh_rx: &mut Option<
+        Receiver<(u64, crate::model::ServerScope, crate::app::CollectedRefresh)>,
+    >,
+    last_side_poll: &mut Instant,
+    status: &mut Option<String>,
+) {
+    *refresh_generation = refresh_generation.wrapping_add(1);
+    *refresh_rx = None;
+    if status.as_deref() == Some("Refreshing...") {
+        *status = None;
+    }
+    *last_side_poll = Instant::now();
+}
+
+fn poll_refresh_result(
+    app: &mut App,
+    session: &mut TuiInputSession,
+    refresh_generation: u64,
+    refresh_rx: &mut Option<
+        Receiver<(u64, crate::model::ServerScope, crate::app::CollectedRefresh)>,
+    >,
+) -> RefreshPoll {
+    let Some(result) = refresh_rx.as_ref().map(Receiver::try_recv) else {
+        return RefreshPoll::Idle;
+    };
+    match result {
+        Ok((gen, scope, collected)) => {
+            *refresh_rx = None;
+            if gen == refresh_generation && app.apply_collected_refresh(&scope, collected) {
+                session.sync_merged(app);
+                RefreshPoll::Applied
+            } else {
+                RefreshPoll::Stale
+            }
+        }
+        Err(TryRecvError::Disconnected) => {
+            *refresh_rx = None;
+            RefreshPoll::Disconnected
+        }
+        Err(TryRecvError::Empty) => RefreshPoll::Idle,
+    }
+}
+
+#[cfg(test)]
+fn apply_refresh_result(
+    app: &mut App,
+    session: &mut TuiInputSession,
+    refresh_generation: u64,
+    refresh_rx: &mut Option<
+        Receiver<(u64, crate::model::ServerScope, crate::app::CollectedRefresh)>,
+    >,
+) -> bool {
+    matches!(
+        poll_refresh_result(app, session, refresh_generation, refresh_rx),
+        RefreshPoll::Applied
+    )
+}
+
+enum ModalOutcome {
+    Confirm(ConfirmKind),
+    Rename {
+        target: crate::model::EntryIdentity,
+        new_label: String,
+    },
+    Quit,
+}
+
+fn handle_modal_key(modal: &mut Option<TuiModal>, key: KeyEvent) -> Option<ModalOutcome> {
+    let current = modal.take()?;
+    match current {
+        TuiModal::Confirm { kind, prompt } => {
+            if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
+                return Some(ModalOutcome::Quit);
+            }
+            match key.code {
+                KeyCode::Char('y' | 'Y')
+                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                {
+                    Some(ModalOutcome::Confirm(kind))
+                }
+                KeyCode::Enter if key.modifiers.is_empty() => Some(ModalOutcome::Confirm(kind)),
+                KeyCode::Char('n' | 'N')
+                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                {
+                    None
+                }
+                KeyCode::Esc if key.modifiers.is_empty() => None,
+                _ => {
+                    *modal = Some(TuiModal::Confirm { kind, prompt });
+                    None
+                }
+            }
+        }
+        TuiModal::Rename {
+            target,
+            prompt,
+            mut input,
+            mut cursor,
+        } => {
+            if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c') {
+                return Some(ModalOutcome::Quit);
+            }
+            match key.code {
+                KeyCode::Esc if key.modifiers.is_empty() => None,
+                KeyCode::Enter if key.modifiers.is_empty() => Some(ModalOutcome::Rename {
+                    target,
+                    new_label: input,
+                }),
+                KeyCode::Backspace if key.modifiers.is_empty() => {
+                    if cursor > 0 {
+                        let prev = input[..cursor]
+                            .char_indices()
+                            .next_back()
+                            .map_or(0, |(idx, _)| idx);
+                        input.drain(prev..cursor);
+                        cursor = prev;
+                    }
+                    *modal = Some(TuiModal::Rename {
+                        target,
+                        prompt,
+                        input,
+                        cursor,
+                    });
+                    None
+                }
+                KeyCode::Delete if key.modifiers.is_empty() => {
+                    if cursor < input.len() {
+                        if let Some(ch) = input[cursor..].chars().next() {
+                            input.drain(cursor..cursor + ch.len_utf8());
+                        }
+                    }
+                    *modal = Some(TuiModal::Rename {
+                        target,
+                        prompt,
+                        input,
+                        cursor,
+                    });
+                    None
+                }
+                KeyCode::Left if key.modifiers.is_empty() => {
+                    if cursor > 0 {
+                        cursor = input[..cursor]
+                            .char_indices()
+                            .next_back()
+                            .map_or(0, |(idx, _)| idx);
+                    }
+                    *modal = Some(TuiModal::Rename {
+                        target,
+                        prompt,
+                        input,
+                        cursor,
+                    });
+                    None
+                }
+                KeyCode::Right if key.modifiers.is_empty() => {
+                    if cursor < input.len() {
+                        cursor += input[cursor..].chars().next().map_or(0, char::len_utf8);
+                    }
+                    *modal = Some(TuiModal::Rename {
+                        target,
+                        prompt,
+                        input,
+                        cursor,
+                    });
+                    None
+                }
+                KeyCode::Home if key.modifiers.is_empty() => {
+                    *modal = Some(TuiModal::Rename {
+                        target,
+                        prompt,
+                        input,
+                        cursor: 0,
+                    });
+                    None
+                }
+                KeyCode::End if key.modifiers.is_empty() => {
+                    let end = input.len();
+                    *modal = Some(TuiModal::Rename {
+                        target,
+                        prompt,
+                        input,
+                        cursor: end,
+                    });
+                    None
+                }
+                KeyCode::Char(ch)
+                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+                {
+                    input.insert(cursor, ch);
+                    cursor += ch.len_utf8();
+                    *modal = Some(TuiModal::Rename {
+                        target,
+                        prompt,
+                        input,
+                        cursor,
+                    });
+                    None
+                }
+                _ => {
+                    *modal = Some(TuiModal::Rename {
+                        target,
+                        prompt,
+                        input,
+                        cursor,
+                    });
+                    None
+                }
+            }
+        }
     }
 }
 
@@ -184,8 +554,16 @@ fn action_loop(
     mut update_check: Option<Receiver<Option<String>>>,
     terminal: &mut TerminalGuard<'_, impl TerminalInput>,
 ) -> io::Result<()> {
-    let mut status = None;
-    let mut input_session = TuiInputSession::legacy(app);
+    app.set_side_mode(persist);
+    let mut status: Option<String> = None;
+    let mut input_session = TuiInputSession::for_app(app);
+    input_session.sync_selection(app);
+    let mut ui = UiState::default();
+    let mut refresh_generation: u64 = 0;
+    let mut refresh_rx: Option<
+        Receiver<(u64, crate::model::ServerScope, crate::app::CollectedRefresh)>,
+    > = None;
+    let mut last_side_poll = Instant::now();
     loop {
         if let Some(result) = update_check.as_ref().map(Receiver::try_recv) {
             match result {
@@ -197,14 +575,53 @@ fn action_loop(
                 Err(TryRecvError::Empty) => {}
             }
         }
+        match poll_refresh_result(app, &mut input_session, refresh_generation, &mut refresh_rx) {
+            RefreshPoll::Applied | RefreshPoll::Stale => {
+                last_side_poll = Instant::now();
+                if status.as_deref() == Some("Refreshing...") {
+                    status = None;
+                }
+            }
+            RefreshPoll::Disconnected => {
+                last_side_poll = Instant::now();
+                if status.as_deref() == Some("Refreshing...") {
+                    status = Some("Refresh failed".into());
+                }
+            }
+            RefreshPoll::Idle => {}
+        }
+        if persist
+            && refresh_rx.is_none()
+            && ui.modal.is_none()
+            && !input_session.state.help_visible()
+            && last_side_poll.elapsed() >= Duration::from_secs(3)
+        {
+            refresh_generation = refresh_generation.wrapping_add(1);
+            refresh_rx = Some(spawn_refresh(app, refresh_generation));
+            last_side_poll = Instant::now();
+        }
+        input_session.sync_selection(app);
         let input_descriptor = input_session.descriptor();
-        terminal
-            .terminal
-            .draw(app, &input_descriptor, status.as_deref())?;
+        {
+            let merged_ref = input_session
+                .merged
+                .as_ref()
+                .map(|(input, state)| (input, state));
+            terminal.terminal.draw(
+                app,
+                &input_descriptor,
+                status.as_deref(),
+                &mut ui,
+                merged_ref,
+            )?;
+        }
         app.commit_displayed_actions();
         let animate = app.animate_spinner;
-        if (animate || update_check.is_some())
-            && !terminal.terminal.poll(Duration::from_millis(125))?
+        if (animate
+            || update_check.is_some()
+            || refresh_rx.is_some()
+            || (persist && terminal.terminal.poll_in_persist()))
+            && !terminal.terminal.poll(Duration::from_millis(100))?
         {
             if animate {
                 app.spinner_tick = app.spinner_tick.wrapping_add(1);
@@ -213,8 +630,104 @@ fn action_loop(
         }
         match terminal.terminal.read()? {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
+                if ui.modal.is_some() {
+                    if let Some(outcome) = handle_modal_key(&mut ui.modal, key) {
+                        match outcome {
+                            ModalOutcome::Confirm(ConfirmKind::CloseWorkspace) => {
+                                invalidate_in_flight_refresh(
+                                    &mut refresh_generation,
+                                    &mut refresh_rx,
+                                    &mut last_side_poll,
+                                    &mut status,
+                                );
+                                if let Err(error) = app.close_selected_workspace() {
+                                    let message = format!("Close failed: {error}");
+                                    app.navigation.server().notify(
+                                        &message,
+                                        false,
+                                        &app.config.notifications,
+                                    );
+                                    status = Some(message);
+                                } else {
+                                    status = None;
+                                    input_session.sync_merged(app);
+                                }
+                            }
+                            ModalOutcome::Confirm(ConfirmKind::Update(version)) => {
+                                terminal.restore()?;
+                                // Explicit F5 confirmation is the only install path.
+                                match crate::update::install(&version) {
+                                    Ok(()) => eprintln!("Updated Herdr Navigator to v{version}."),
+                                    Err(error) => eprintln!("Update failed: {error}"),
+                                }
+                                return Ok(());
+                            }
+                            ModalOutcome::Quit => return Ok(()),
+                            ModalOutcome::Rename { target, new_label } => {
+                                match app.rename_by_identity(&target, &new_label) {
+                                    Ok(message) => {
+                                        invalidate_in_flight_refresh(
+                                            &mut refresh_generation,
+                                            &mut refresh_rx,
+                                            &mut last_side_poll,
+                                            &mut status,
+                                        );
+                                        app.refresh();
+                                        input_session.sync_merged(app);
+                                        status = Some(message);
+                                    }
+                                    Err(error) => status = Some(format!("Rename failed: {error}")),
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if input_session.state.help_visible() {
+                    match key.code {
+                        KeyCode::Up | KeyCode::Char('k') if key.modifiers.is_empty() => {
+                            ui.help_scroll = ui.help_scroll.saturating_sub(1);
+                            continue;
+                        }
+                        KeyCode::Down | KeyCode::Char('j') if key.modifiers.is_empty() => {
+                            ui.help_scroll =
+                                ui.help_scroll.saturating_add(1).min(ui.help_max_scroll);
+                            continue;
+                        }
+                        KeyCode::PageUp if key.modifiers.is_empty() => {
+                            ui.help_scroll = ui.help_scroll.saturating_sub(5);
+                            continue;
+                        }
+                        KeyCode::PageDown if key.modifiers.is_empty() => {
+                            ui.help_scroll =
+                                ui.help_scroll.saturating_add(5).min(ui.help_max_scroll);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                } else if input_descriptor.details.visible && key.modifiers.is_empty() {
+                    match key.code {
+                        KeyCode::PageUp => {
+                            ui.preview_scroll = ui.preview_scroll.saturating_sub(5);
+                            continue;
+                        }
+                        KeyCode::PageDown => {
+                            ui.preview_scroll = ui
+                                .preview_scroll
+                                .saturating_add(5)
+                                .min(ui.preview_max_scroll);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 match handle_key(app, &mut input_session, key) {
-                    Action::Continue => {}
+                    Action::Continue => {
+                        status = None;
+                        if !input_session.state.help_visible() {
+                            ui.help_scroll = 0;
+                        }
+                    }
                     Action::Status(message) => status = Some(message),
                     Action::Quit => return Ok(()),
                     Action::Open(intent) => {
@@ -238,27 +751,40 @@ fn action_loop(
                             Ok(()) if !persist => return Ok(()),
                             Ok(()) => {
                                 status = None;
+                                invalidate_in_flight_refresh(
+                                    &mut refresh_generation,
+                                    &mut refresh_rx,
+                                    &mut last_side_poll,
+                                    &mut status,
+                                );
                                 app.refresh();
+                                input_session.sync_merged(app);
                             }
                             Err(error) => status = Some(format!("Open failed: {error}")),
                         }
                     }
-                    Action::Update => {
-                        terminal.restore()?;
-                        if let Some(version) = app.update_available.clone() {
-                            if terminal
-                                .terminal
-                                .confirm(&format!("Update Herdr Navigator to v{version}?"))?
-                            {
-                                // Explicit F5 confirmation is the only install path.
-                                match crate::update::install(&version) {
-                                    Ok(()) => eprintln!("Updated Herdr Navigator to v{version}."),
-                                    Err(error) => eprintln!("Update failed: {error}"),
-                                }
-                                return Ok(());
-                            }
+                    Action::OpenTypedDir => match app.open_typed_directory() {
+                        Ok(_) if !persist => return Ok(()),
+                        Ok(msg) => {
+                            status = Some(msg);
+                            invalidate_in_flight_refresh(
+                                &mut refresh_generation,
+                                &mut refresh_rx,
+                                &mut last_side_poll,
+                                &mut status,
+                            );
+                            app.refresh();
+                            input_session.sync_merged(app);
                         }
-                        terminal.resume()?;
+                        Err(error) => status = Some(format!("Open failed: {error}")),
+                    },
+                    Action::Update => {
+                        if let Some(version) = app.update_available.clone() {
+                            ui.modal = Some(TuiModal::Confirm {
+                                kind: ConfirmKind::Update(version.clone()),
+                                prompt: format!("Update Herdr Navigator to v{version}?"),
+                            });
+                        }
                     }
                     Action::Mark => {
                         if let Err(error) = app.toggle_selected_pin() {
@@ -269,6 +795,9 @@ fn action_loop(
                                 &app.config.notifications,
                             );
                             status = Some(message);
+                        } else {
+                            status = None;
+                            input_session.sync_merged(app);
                         }
                     }
                     Action::CloseWorkspace => {
@@ -276,21 +805,24 @@ fn action_loop(
                             status = Some(format!("Close failed: {error}"));
                             continue;
                         }
-                        let confirmed = if app.config.picker.confirm_close_workspace {
+                        if app.config.picker.confirm_close_workspace {
                             let title = app
                                 .close_description()
                                 .unwrap_or("selected workspace")
                                 .to_string();
-                            terminal.restore()?;
-                            let confirmed = terminal.terminal.confirm(&format!(
-                                "Close workspace {title:?}? Running processes may stop."
-                            ))?;
-                            terminal.resume()?;
-                            confirmed
+                            ui.modal = Some(TuiModal::Confirm {
+                                kind: ConfirmKind::CloseWorkspace,
+                                prompt: format!(
+                                    "Close workspace {title:?}? Running processes may stop."
+                                ),
+                            });
                         } else {
-                            true
-                        };
-                        if confirmed {
+                            invalidate_in_flight_refresh(
+                                &mut refresh_generation,
+                                &mut refresh_rx,
+                                &mut last_side_poll,
+                                &mut status,
+                            );
                             if let Err(error) = app.close_selected_workspace() {
                                 let message = format!("Close failed: {error}");
                                 app.navigation.server().notify(
@@ -299,9 +831,159 @@ fn action_loop(
                                     &app.config.notifications,
                                 );
                                 status = Some(message);
+                            } else {
+                                status = None;
+                                input_session.sync_merged(app);
                             }
                         }
                     }
+                    Action::Refresh => {
+                        if refresh_rx.is_none() {
+                            refresh_generation = refresh_generation.wrapping_add(1);
+                            refresh_rx = Some(spawn_refresh(app, refresh_generation));
+                            last_side_poll = Instant::now();
+                        }
+                        status = Some("Refreshing...".into());
+                    }
+                    Action::OpenInTab => match app.open_selected_in_tab() {
+                        Ok(_) if !persist => return Ok(()),
+                        Ok(msg) => {
+                            status = Some(msg);
+                            invalidate_in_flight_refresh(
+                                &mut refresh_generation,
+                                &mut refresh_rx,
+                                &mut last_side_poll,
+                                &mut status,
+                            );
+                            app.refresh();
+                            input_session.sync_merged(app);
+                        }
+                        Err(error) => status = Some(format!("Open in tab failed: {error}")),
+                    },
+                    Action::OpenInSplit => match app.open_selected_in_split() {
+                        Ok(_) if !persist => return Ok(()),
+                        Ok(msg) => {
+                            status = Some(msg);
+                            invalidate_in_flight_refresh(
+                                &mut refresh_generation,
+                                &mut refresh_rx,
+                                &mut last_side_poll,
+                                &mut status,
+                            );
+                            app.refresh();
+                            input_session.sync_merged(app);
+                        }
+                        Err(error) => status = Some(format!("Open in split failed: {error}")),
+                    },
+                    Action::CopyPath => match app.copy_selected_path() {
+                        Ok(_) => status = Some("Copied path".into()),
+                        Err(error) => status = Some(format!("Copy path failed: {error}")),
+                    },
+                    Action::RenameTarget => {
+                        if let Some(entry) = app.selected_entry() {
+                            let target = entry.key().clone();
+                            let initial = display_title(entry).to_string();
+                            let cursor = initial.len();
+                            ui.modal = Some(TuiModal::Rename {
+                                target,
+                                prompt: "Rename target:".into(),
+                                input: initial,
+                                cursor,
+                            });
+                        } else {
+                            status = Some("Rename failed: nothing selected".into());
+                        }
+                    }
+                }
+                input_session.sync_selection(app);
+            }
+            Event::Mouse(mouse) if ui.modal.is_none() && !input_session.state.help_visible() => {
+                let pos = (mouse.column, mouse.row).into();
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if ui.hits.list.contains(pos) {
+                            let rel_y = (mouse.row - ui.hits.list.y) as usize;
+                            if let Some((_, picker_state)) = input_session.merged.as_mut() {
+                                if let Some(row_id) = ui.hits.merged_rows.get(rel_y) {
+                                    let position = if ui.hits.merged_flat {
+                                        &mut picker_state.flat
+                                    } else {
+                                        &mut picker_state.browse
+                                    };
+                                    position.selection = Some(row_id.clone());
+                                    status = None;
+                                    input_session.sync_selection(app);
+                                }
+                            } else if let Some(Some(row_idx)) = ui.hits.row_entries.get(rel_y) {
+                                if *row_idx < app.filtered.len() {
+                                    app.select_row(*row_idx);
+                                    status = None;
+                                }
+                            }
+                        }
+                    }
+                    MouseEventKind::ScrollUp => {
+                        if ui.hits.list.contains(pos) {
+                            if let Some((picker_input, picker_state)) =
+                                input_session.merged.as_mut()
+                            {
+                                let projection = app.picker_projection(picker_input, picker_state);
+                                if !projection.rows.is_empty() {
+                                    let current = projection.selection.as_ref().and_then(|id| {
+                                        projection.rows.iter().position(|r| &r.id == id)
+                                    });
+                                    let next_idx = current.map_or(0, |i| i.saturating_sub(1));
+                                    let position = if projection.flat {
+                                        &mut picker_state.flat
+                                    } else {
+                                        &mut picker_state.browse
+                                    };
+                                    position.selection = Some(projection.rows[next_idx].id.clone());
+                                    status = None;
+                                    input_session.sync_selection(app);
+                                }
+                            } else {
+                                app.prev();
+                                status = None;
+                            }
+                        } else if ui.hits.preview.contains(pos) {
+                            ui.preview_scroll = ui.preview_scroll.saturating_sub(1);
+                        }
+                    }
+                    MouseEventKind::ScrollDown => {
+                        if ui.hits.list.contains(pos) {
+                            if let Some((picker_input, picker_state)) =
+                                input_session.merged.as_mut()
+                            {
+                                let projection = app.picker_projection(picker_input, picker_state);
+                                if !projection.rows.is_empty() {
+                                    let current = projection.selection.as_ref().and_then(|id| {
+                                        projection.rows.iter().position(|r| &r.id == id)
+                                    });
+                                    let next_idx = current.map_or(0, |i| {
+                                        (i + 1).min(projection.rows.len() - 1)
+                                    });
+                                    let position = if projection.flat {
+                                        &mut picker_state.flat
+                                    } else {
+                                        &mut picker_state.browse
+                                    };
+                                    position.selection = Some(projection.rows[next_idx].id.clone());
+                                    status = None;
+                                    input_session.sync_selection(app);
+                                }
+                            } else {
+                                app.next();
+                                status = None;
+                            }
+                        } else if ui.hits.preview.contains(pos) {
+                            ui.preview_scroll = ui
+                                .preview_scroll
+                                .saturating_add(1)
+                                .min(ui.preview_max_scroll);
+                        }
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -309,62 +991,117 @@ fn action_loop(
     }
 }
 
-fn confirm(prompt: &str) -> io::Result<bool> {
-    eprintln!("{prompt} [y/N]");
-    let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    Ok(matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
-}
-
 enum Action {
     Continue,
     Status(String),
     Quit,
     Open(ActivationIntent),
+    OpenTypedDir,
     Update,
     CloseWorkspace,
     Mark,
+    Refresh,
+    OpenInTab,
+    OpenInSplit,
+    CopyPath,
+    RenameTarget,
 }
 
 fn handle_key(app: &mut App, session: &mut TuiInputSession, key: KeyEvent) -> Action {
-    debug_assert!(session.merged.is_none());
-    let selected = app.selected_entry().map(|entry| {
-        let resolved = app.resolved_action(entry, crate::actions::Slot::Primary);
-        SelectedAction {
-            identity: entry.key().clone(),
-            unavailable: resolved.unavailable,
-        }
-    });
-    let rows = match &selected {
-        Some(action) => Rows {
-            rows: vec![input::RowView {
-                id: crate::picker::RowId::Destination(action.identity.clone()),
-                ancestors: Vec::new(),
-                disclosure: false,
-                expanded: false,
-                action: Some(action.clone()),
-            }],
-            selection: Some(crate::picker::RowId::Destination(action.identity.clone())),
-            flat: true,
-        },
-        None => Rows::default(),
-    };
-    let actions = ActionAvailability {
-        selected,
-        template: app.directory_template_for_selected().is_some(),
-        close: app.can_close_selected(),
-        update: app.update_available.is_some(),
-        reject_unavailable: false,
-    };
     let config = app.config.picker.clone();
-    let visible = VisibleRegions::legacy(session.state.details.visible);
+    let (rows, actions, visible) = if let Some((picker_input, picker_state)) = &session.merged {
+        let projection = app.picker_projection(picker_input, picker_state);
+        let rows = Rows::from_projection(&projection, picker_state);
+        let selected_entry = projection
+            .selection
+            .as_ref()
+            .and_then(|id| {
+                projection
+                    .rows
+                    .iter()
+                    .find(|row| &row.id == id)
+                    .and_then(|row| row.destination)
+            })
+            .map(|dest| &dest.entry);
+        let selected = selected_entry.map(|entry| {
+            let resolved = app.resolved_action(entry, crate::actions::Slot::Primary);
+            SelectedAction {
+                identity: entry.key().clone(),
+                unavailable: resolved.unavailable,
+            }
+        });
+        let template = selected_entry.is_some_and(|e| {
+            app.config
+                .picker
+                .directory_template
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+                && e.destination_kind() == crate::model::DestinationKind::Folder
+        });
+        let selected_identity = selected_entry.map(|e| e.key().clone());
+        app.set_merged_selection(selected_identity);
+        let close = app.can_close_selected();
+        let actions = ActionAvailability {
+            selected,
+            template,
+            close,
+            update: app.update_available.is_some(),
+            reject_unavailable: false,
+        };
+        let visible = VisibleRegions::merged(session.state.details.visible);
+        (rows, actions, visible)
+    } else {
+        let selected = app.selected_entry().map(|entry| {
+            let resolved = app.resolved_action(entry, crate::actions::Slot::Primary);
+            SelectedAction {
+                identity: entry.key().clone(),
+                unavailable: resolved.unavailable,
+            }
+        });
+        let rows = match &selected {
+            Some(action) => Rows {
+                rows: vec![input::RowView {
+                    id: crate::picker::RowId::Destination(action.identity.clone()),
+                    ancestors: Vec::new(),
+                    disclosure: false,
+                    expanded: false,
+                    action: Some(action.clone()),
+                }],
+                selection: Some(crate::picker::RowId::Destination(action.identity.clone())),
+                flat: true,
+            },
+            None => Rows::default(),
+        };
+        let actions = ActionAvailability {
+            selected,
+            template: app.directory_template_for_selected().is_some(),
+            close: app.can_close_selected(),
+            update: app.update_available.is_some(),
+            reject_unavailable: false,
+        };
+        let visible = VisibleRegions::legacy(session.state.details.visible);
+        (rows, actions, visible)
+    };
+
+    let list_empty = if session.merged.is_some() {
+        rows.rows.is_empty()
+    } else {
+        app.filtered.is_empty()
+    };
+    if !session.state.help_visible()
+        && session.state.menu.is_none()
+        && list_empty
+        && key.code == KeyCode::Enter
+        && key.modifiers.is_empty()
+        && app.typed_directory_candidate().is_some()
+    {
+        return Action::OpenTypedDir;
+    }
+
     let effects = input::reduce(
         &mut session.state,
         &mut app.query,
-        None,
+        session.merged.as_mut().map(|(_, state)| state),
         key,
         InputContext {
             config: &config,
@@ -398,10 +1135,18 @@ fn handle_key(app: &mut App, session: &mut TuiInputSession, key: KeyEvent) -> Ac
             InputEffect::ToggleMark => action = Action::Mark,
             InputEffect::CloseWorkspace => action = Action::CloseWorkspace,
             InputEffect::Update => action = Action::Update,
+            InputEffect::Refresh => action = Action::Refresh,
+            InputEffect::OpenInTab => action = Action::OpenInTab,
+            InputEffect::OpenInSplit => action = Action::OpenInSplit,
+            InputEffect::CopyPath => action = Action::CopyPath,
+            InputEffect::RenameTarget => action = Action::RenameTarget,
         }
     }
-    if filter_changed {
+    if filter_changed && session.merged.is_none() {
         app.apply_filter();
+    }
+    if session.merged.is_some() {
+        session.sync_selection(app);
     }
     action
 }
@@ -412,7 +1157,32 @@ fn draw(f: &mut Frame, app: &App) {
     draw_with_status(f, app, &input, None);
 }
 
+#[cfg(test)]
 fn draw_with_status(f: &mut Frame, app: &App, input: &Descriptor, status: Option<&str>) {
+    let mut ui = UiState::default();
+    draw_frame(f, app, input, status, &mut ui, None);
+}
+
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn display_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+fn draw_frame(
+    f: &mut Frame,
+    app: &App,
+    input: &Descriptor,
+    status: Option<&str>,
+    ui: &mut UiState,
+    merged: Option<(&crate::picker::PickerInput, &crate::picker::PickerState)>,
+) {
     let area = f.area();
     f.render_widget(Clear, area);
     // Herdr already frames and titles the plugin pane; a second border here
@@ -421,21 +1191,46 @@ fn draw_with_status(f: &mut Frame, app: &App, input: &Descriptor, status: Option
     let inner = outer.inner(area);
     f.render_widget(outer, area);
 
+    let status_height = status
+        .map(|msg| {
+            if inner.width == 0 {
+                1
+            } else {
+                let wrapped: usize = msg
+                    .lines()
+                    .map(|line| wrap_help_description(line, inner.width as usize).len().max(1))
+                    .sum();
+                (wrapped.max(1) as u16).clamp(1, 3)
+            }
+        })
+        .unwrap_or(0);
+    let status_paragraph = status.map(|msg| {
+        Paragraph::new(msg)
+            .style(Style::default().fg(app.theme.red))
+            .wrap(Wrap { trim: true })
+    });
+    let diag_height = u16::from(!app.collector_diagnostics.is_empty());
+
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(4),
+            Constraint::Length(if app.update_available.is_some() { 5 } else { 4 }),
             Constraint::Min(3),
-            Constraint::Length(if status.is_some() { 2 } else { 0 }),
+            Constraint::Length(status_height),
+            Constraint::Length(diag_height),
             Constraint::Length(2),
         ])
         .split(inner);
 
-    let filter = app
-        .source_filter
-        .as_ref()
-        .map(|s| s.label())
-        .unwrap_or("all");
+    let filter = if let Some((picker_input, picker_state)) = merged {
+        merged_filter_label(picker_input, picker_state)
+    } else {
+        app.source_filter
+            .as_ref()
+            .map(|s| s.label())
+            .unwrap_or("all")
+            .to_string()
+    };
     let mut query_block = Block::default()
         .style(Style::default().bg(app.theme.panel_bg))
         .borders(Borders::BOTTOM);
@@ -481,6 +1276,7 @@ fn draw_with_status(f: &mut Frame, app: &App, input: &Descriptor, status: Option
         Line::from("Server scope: owner unknown"),
         Line::from(inventory_line),
     ];
+    let query_inner = query_block.inner(rows[0]);
     let search = Paragraph::new(lines).block(query_block);
     f.render_widget(search, rows[0]);
 
@@ -496,22 +1292,230 @@ fn draw_with_status(f: &mut Frame, app: &App, input: &Descriptor, status: Option
             .split(rows[1])
     };
 
-    draw_list(f, app, body[0]);
-    if input.details.visible {
-        draw_preview(f, app, body[1]);
+    ui.hits.list = body[0];
+    ui.hits.preview = if input.details.visible {
+        body[1]
+    } else {
+        Rect::default()
+    };
+    ui.hits.row_entries.clear();
+    ui.hits.merged_rows.clear();
+
+    if let Some((picker_input, picker_state)) = merged {
+        draw_merged_list(f, app, picker_input, picker_state, body[0], ui);
+    } else {
+        draw_list_with_ui(f, app, body[0], ui);
     }
 
-    if let Some(status) = status {
+    if input.details.visible {
+        draw_preview(f, app, body[1], ui);
+    }
+
+    if let Some(p) = status_paragraph {
+        f.render_widget(p, rows[2]);
+    }
+    if diag_height > 0 {
+        let diag_text = app.collector_diagnostics.join(" · ");
         f.render_widget(
-            Paragraph::new(status)
-                .style(Style::default().fg(app.theme.red))
-                .wrap(Wrap { trim: false }),
-            rows[2],
+            Paragraph::new(diag_text).style(
+                Style::default()
+                    .fg(app.theme.overlay0)
+                    .add_modifier(Modifier::DIM),
+            ),
+            rows[3],
         );
     }
-    draw_key_hints(f, app, input, rows[3]);
+    draw_key_hints(f, app, input, rows[4]);
     if input.help {
-        draw_keybindings_help(f, app, input, area);
+        draw_keybindings_help(f, app, input, area, ui);
+    }
+    if let Some(modal) = &ui.modal {
+        draw_modal(f, app, modal, area);
+    } else if !input.help {
+        if let Some(menu) = &input.menu {
+            draw_menu(f, app, menu, merged, area);
+        } else if input.focus == crate::keymap::Focus::Query
+            && query_inner.width > 0
+            && query_inner.height > 0
+        {
+            let safe_cursor = clamp_char_boundary(&app.query, input.cursor);
+            let cursor_offset = display_width(&app.query[..safe_cursor]) as u16;
+            let prefix_width = display_width("query ") as u16;
+            let max_x = query_inner.x + query_inner.width.saturating_sub(1);
+            let cursor_x = (query_inner.x + prefix_width + cursor_offset).min(max_x);
+            f.set_cursor_position((cursor_x, query_inner.y));
+        }
+    }
+}
+
+fn merged_filter_label(
+    picker_input: &crate::picker::PickerInput,
+    picker_state: &crate::picker::PickerState,
+) -> String {
+    let mut parts = Vec::new();
+    match &picker_state.filters.machine {
+        crate::picker::MachineFilter::All => {}
+        crate::picker::MachineFilter::Machine(key) => {
+            let label = picker_input
+                .headings
+                .iter()
+                .find(|h| matches!(&h.owner, crate::picker::Owner::Machine(m) if m == key))
+                .map(|h| h.label.as_str())
+                .unwrap_or("machine");
+            parts.push(format!("machine:{label}"));
+        }
+    }
+    let kind_label = match picker_state.filters.kind {
+        crate::picker::TypeFilter::All => None,
+        crate::picker::TypeFilter::Machines => Some("machines"),
+        crate::picker::TypeFilter::Workspaces => Some("workspaces"),
+        crate::picker::TypeFilter::Panes => Some("panes"),
+        crate::picker::TypeFilter::Agents => Some("agents"),
+        crate::picker::TypeFilter::Projects => Some("projects"),
+        crate::picker::TypeFilter::Folders => Some("folders"),
+        crate::picker::TypeFilter::Sessions => Some("sessions"),
+        crate::picker::TypeFilter::Actions => Some("actions"),
+    };
+    if let Some(kind) = kind_label {
+        parts.push(format!("type:{kind}"));
+    }
+    if let Some(source) = picker_state.filters.provenance {
+        parts.push(format!("source:{}", source.label()));
+    }
+    if parts.is_empty() {
+        "all".into()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn draw_menu(
+    f: &mut Frame,
+    app: &App,
+    menu: &input::Menu,
+    merged: Option<(&crate::picker::PickerInput, &crate::picker::PickerState)>,
+    area: Rect,
+) {
+    let (title, labels, pending): (&str, Vec<String>, usize) = match menu {
+        input::Menu::Machine { options, pending } => (
+            " Machine Filter ",
+            options
+                .iter()
+                .map(|opt| match opt {
+                    crate::picker::MachineFilter::All => "All machines".to_string(),
+                    crate::picker::MachineFilter::Machine(key) => merged
+                        .and_then(|(input, _)| {
+                            input.headings.iter().find(|h| {
+                                matches!(&h.owner, crate::picker::Owner::Machine(m) if m == key)
+                            })
+                        })
+                        .map(|h| h.label.clone())
+                        .unwrap_or_else(|| "Machine".to_string()),
+                })
+                .collect(),
+            *pending,
+        ),
+        input::Menu::Type { options, pending } => (
+            " Type Filter ",
+            options
+                .iter()
+                .map(|opt| {
+                    match opt {
+                        crate::picker::TypeFilter::All => "All types",
+                        crate::picker::TypeFilter::Machines => "Machines",
+                        crate::picker::TypeFilter::Workspaces => "Workspaces",
+                        crate::picker::TypeFilter::Panes => "Panes",
+                        crate::picker::TypeFilter::Agents => "Agents",
+                        crate::picker::TypeFilter::Projects => "Projects",
+                        crate::picker::TypeFilter::Folders => "Folders",
+                        crate::picker::TypeFilter::Sessions => "Sessions",
+                        crate::picker::TypeFilter::Actions => "Actions",
+                    }
+                    .to_string()
+                })
+                .collect(),
+            *pending,
+        ),
+    };
+    let height = (labels.len() as u16 + 2).min(area.height.saturating_sub(2).max(3));
+    let popup = area.centered(Constraint::Percentage(44), Constraint::Length(height));
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(app.theme.accent))
+        .style(Style::default().bg(app.theme.panel_bg));
+    let items: Vec<ListItem> = labels
+        .into_iter()
+        .enumerate()
+        .map(|(idx, label)| {
+            let prefix = if idx == pending { "→ " } else { "  " };
+            let style = if idx == pending {
+                Style::default()
+                    .fg(app.theme.text)
+                    .bg(app.theme.surface0)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.theme.text)
+            };
+            ListItem::new(Line::styled(format!("{prefix}{label}"), style))
+        })
+        .collect();
+    f.render_widget(Clear, popup);
+    f.render_widget(List::new(items).block(block), popup);
+}
+
+fn draw_modal(f: &mut Frame, app: &App, modal: &TuiModal, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(app.theme.accent))
+        .style(Style::default().bg(app.theme.panel_bg));
+    match modal {
+        TuiModal::Confirm { prompt, .. } => {
+            let popup = area.centered(Constraint::Percentage(64), Constraint::Length(6));
+            let inner = block.inner(popup);
+            f.render_widget(Clear, popup);
+            f.render_widget(block.title(" Confirm "), popup);
+            let text = Text::from(vec![
+                Line::styled(prompt.as_str(), Style::default().fg(app.theme.text)),
+                Line::default(),
+                Line::styled(
+                    "[y/Enter] Confirm   [n/Esc] Cancel",
+                    Style::default().fg(app.theme.accent),
+                ),
+            ]);
+            f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), inner);
+        }
+        TuiModal::Rename {
+            target: _,
+            prompt,
+            input,
+            cursor,
+        } => {
+            let popup = area.centered(Constraint::Percentage(60), Constraint::Length(6));
+            let inner = block.inner(popup);
+            f.render_widget(Clear, popup);
+            f.render_widget(block.title(" Rename "), popup);
+            let text = Text::from(vec![
+                Line::styled(prompt.as_str(), Style::default().fg(app.theme.overlay0)),
+                Line::styled(
+                    input.as_str(),
+                    Style::default()
+                        .fg(app.theme.text)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    "[Enter] Save   [Esc] Cancel",
+                    Style::default().fg(app.theme.accent),
+                ),
+            ]);
+            f.render_widget(Paragraph::new(text), inner);
+            if inner.width > 0 && inner.height > 1 {
+                let safe_cursor = clamp_char_boundary(input, *cursor);
+                let offset = display_width(&input[..safe_cursor]) as u16;
+                let max_x = inner.x + inner.width.saturating_sub(1);
+                f.set_cursor_position(((inner.x + offset).min(max_x), inner.y + 1));
+            }
+        }
     }
 }
 
@@ -655,7 +1659,13 @@ fn wrap_help_description(description: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn draw_keybindings_help(f: &mut Frame, app: &App, input: &Descriptor, area: Rect) {
+fn draw_keybindings_help(
+    f: &mut Frame,
+    app: &App,
+    input: &Descriptor,
+    area: Rect,
+    ui: &mut UiState,
+) {
     let bindings = effective_bindings(&app.config.picker, input.key_context, key_availability(app));
     let block = Block::default()
         .title(" Keybindings ")
@@ -733,9 +1743,12 @@ fn draw_keybindings_help(f: &mut Frame, app: &App, input: &Descriptor, area: Rec
     };
     let left = build_lines(&["Navigation", "Editing"], probe_columns[0].width);
     let right = build_lines(&["Actions", "View", "Filters"], probe_columns[1].width);
-    let height = (left.len().max(right.len()) as u16 + 2).min(area.height.saturating_sub(2).max(1));
+    let total_lines = left.len().max(right.len()) as u16;
+    let height = (total_lines + 2).min(area.height.saturating_sub(2).max(1));
     let popup = area.centered(Constraint::Percentage(94), Constraint::Length(height));
     let content = block.inner(popup);
+    ui.help_max_scroll = total_lines.saturating_sub(content.height);
+    ui.help_scroll = ui.help_scroll.min(ui.help_max_scroll);
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
@@ -744,7 +1757,9 @@ fn draw_keybindings_help(f: &mut Frame, app: &App, input: &Descriptor, area: Rec
     f.render_widget(block, popup);
     for (lines, column) in [(left, columns[0]), (right, columns[1])] {
         f.render_widget(
-            Paragraph::new(Text::from(lines)).style(Style::default().bg(app.theme.panel_bg)),
+            Paragraph::new(Text::from(lines))
+                .style(Style::default().bg(app.theme.panel_bg))
+                .scroll((ui.help_scroll, 0)),
             column,
         );
     }
@@ -878,18 +1893,27 @@ fn metadata_width(width: u16) -> usize {
     }
 }
 
-fn truncate_end(value: &str, max_chars: usize) -> String {
-    if value.chars().count() <= max_chars {
+fn truncate_end(value: &str, max_width: usize) -> String {
+    if display_width(value) <= max_width {
         return value.into();
     }
-    if max_chars == 0 {
+    if max_width == 0 {
         return String::new();
     }
-    value
-        .chars()
-        .take(max_chars.saturating_sub(1))
-        .chain(std::iter::once('…'))
-        .collect()
+    let budget = max_width.saturating_sub(display_width("…"));
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in value.chars() {
+        let mut buf = [0u8; 4];
+        let w = display_width(ch.encode_utf8(&mut buf));
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 fn entry_branch(app: &App, entry: &Entry, group_end: bool) -> (&'static str, Color) {
@@ -914,10 +1938,17 @@ fn entry_branch(app: &App, entry: &Entry, group_end: bool) -> (&'static str, Col
     }
 }
 
+#[cfg(test)]
 fn draw_list(f: &mut Frame, app: &App, area: Rect) {
+    let mut ui = UiState::default();
+    draw_list_with_ui(f, app, area, &mut ui);
+}
+
+fn draw_list_with_ui(f: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
     let show_scores = !app.query.trim().is_empty();
     let row_width = area.width.saturating_sub(3) as usize;
     let mut items = Vec::new();
+    let mut item_heights: Vec<(Option<usize>, usize)> = Vec::new();
     let mut selected_row = None;
     for (row, idx) in app.filtered.iter().enumerate() {
         let e = &app.entries[*idx];
@@ -931,6 +1962,7 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
                 format!(" ▾ {} ", e.source_name()),
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ))));
+            item_heights.push((None, 1));
         }
 
         if row == app.selected {
@@ -939,6 +1971,12 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
         let (branch, branch_color) = entry_branch(app, e, group_end);
         let score = show_scores
             .then(|| app.filtered_scores.get(row).map(|s| format!("score {s}")))
+            .flatten();
+        let open_badge = (matches!(e.source, Source::Zoxide | Source::Root | Source::Project)
+            && e.open_in.is_some())
+        .then_some(" [open]");
+        let worktree_badge = (e.source == Source::Workspace)
+            .then(|| e.worktree.as_deref().map(|wt| format!(" [{wt}]")))
             .flatten();
 
         if app.config.picker.detailed_rows {
@@ -956,26 +1994,20 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
                 && !raw_metadata.is_empty()
                 && raw_metadata != raw_path;
             let separator_width = usize::from(show_metadata && status_label.is_some()) * 3;
+            let status_label_width = status_label.map(display_width).unwrap_or(0);
             let metadata_budget = meta_width
-                .saturating_sub(
-                    status_label
-                        .map(str::chars)
-                        .map(Iterator::count)
-                        .unwrap_or(0),
-                )
+                .saturating_sub(status_label_width)
                 .saturating_sub(separator_width);
             let metadata = if show_metadata {
                 truncate_end(&raw_metadata, metadata_budget)
             } else {
                 String::new()
             };
-            let right_width = metadata.chars().count()
-                + separator_width
-                + status_label
-                    .map(str::chars)
-                    .map(Iterator::count)
-                    .unwrap_or(0);
-            let fixed_width = branch.chars().count() + icon.chars().count();
+            let actual_sep = usize::from(!metadata.is_empty() && status_label.is_some()) * 3;
+            let right_width = display_width(&metadata) + actual_sep + status_label_width;
+            let badge_width = open_badge.map(display_width).unwrap_or(0)
+                + worktree_badge.as_deref().map(display_width).unwrap_or(0);
+            let fixed_width = display_width(branch) + display_width(&icon) + badge_width;
             let right_column_width = if right_width > 0 {
                 meta_width.max(right_width)
             } else {
@@ -992,7 +2024,7 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
                 " ".repeat(
                     row_width
                         .saturating_sub(fixed_width)
-                        .saturating_sub(title.chars().count())
+                        .saturating_sub(display_width(&title))
                         .saturating_sub(right_column_width),
                 )
             };
@@ -1004,6 +2036,12 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
                 Span::styled(icon, Style::default().fg(status_color)),
                 Span::styled(title, Style::default().fg(app.theme.text)),
             ];
+            if let Some(wt) = worktree_badge {
+                title_spans.push(Span::styled(wt, Style::default().fg(app.theme.subtext0)));
+            }
+            if let Some(badge) = open_badge {
+                title_spans.push(Span::styled(badge, Style::default().fg(app.theme.teal)));
+            }
             if right_width > 0 {
                 title_spans.push(Span::raw(spacer));
                 if let Some(status_label) = status_label {
@@ -1026,7 +2064,7 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
 
             if e.pane.is_some() || matches!(e.source, Source::Zoxide | Source::Root) {
                 let detail_branch = if group_end { "     " } else { "  │  " };
-                let path_budget = row_width.saturating_sub(detail_branch.chars().count());
+                let path_budget = row_width.saturating_sub(display_width(detail_branch));
                 let detail = if e.pane.is_some() {
                     entry_metadata(e)
                 } else {
@@ -1040,8 +2078,10 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
                         Span::styled(path, Style::default().fg(app.theme.subtext0)),
                     ]),
                 ]));
+                item_heights.push((Some(row), 2));
             } else {
                 items.push(ListItem::new(Line::from(title_spans)));
+                item_heights.push((Some(row), 1));
             }
         } else {
             let status_text = entry_status(e);
@@ -1058,16 +2098,19 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
             } else {
                 format!("  {metadata}")
             };
-            let left_len = branch.chars().count()
-                + status.chars().count()
-                + e.title.chars().count()
-                + subtitle.chars().count();
+            let badge_width = open_badge.map(display_width).unwrap_or(0)
+                + worktree_badge.as_deref().map(display_width).unwrap_or(0);
+            let left_len = display_width(branch)
+                + display_width(&status)
+                + display_width(&e.title)
+                + badge_width
+                + display_width(&subtitle);
             let spacer = score
                 .as_ref()
                 .map(|score| {
                     " ".repeat(
                         row_width
-                            .saturating_sub(left_len + score.chars().count())
+                            .saturating_sub(left_len + display_width(score))
                             .max(2),
                     )
                 })
@@ -1081,19 +2124,48 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
                         .unwrap_or(color)),
                 ),
                 Span::styled(e.title.clone(), Style::default().fg(app.theme.text)),
-                Span::styled(subtitle, Style::default().fg(app.theme.subtext0)),
             ];
+            if let Some(wt) = worktree_badge {
+                spans.push(Span::styled(wt, Style::default().fg(app.theme.subtext0)));
+            }
+            if let Some(badge) = open_badge {
+                spans.push(Span::styled(badge, Style::default().fg(app.theme.teal)));
+            }
+            spans.push(Span::styled(subtitle, Style::default().fg(app.theme.subtext0)));
             if let Some(score) = score {
                 spans.push(Span::raw(spacer));
                 spans.push(Span::styled(score, Style::default().fg(app.theme.overlay0)));
             }
             items.push(ListItem::new(Line::from(spans)));
+            item_heights.push((Some(row), 1));
         }
     }
+
+    if app.filtered.is_empty() {
+        if let Some(candidate) = app.typed_directory_candidate() {
+            items.push(ListItem::new(Line::from(vec![
+                Span::styled(
+                    "  ↵ Open directory ",
+                    Style::default()
+                        .fg(app.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    candidate.display().to_string(),
+                    Style::default().fg(app.theme.text),
+                ),
+            ])));
+            item_heights.push((None, 1));
+            selected_row = Some(0);
+        }
+    }
+
     let mut state = ListState::default();
     state.select(selected_row);
+    let block = Block::default().title(" Results ").borders(Borders::RIGHT);
+    ui.hits.list = block.inner(area);
     let list = List::new(items)
-        .block(Block::default().title(" Results ").borders(Borders::RIGHT))
+        .block(block)
         .highlight_style(
             Style::default()
                 .bg(app.theme.surface0)
@@ -1101,23 +2173,159 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
         )
         .highlight_symbol("→ ");
     f.render_stateful_widget(list, area, &mut state);
+    for (entry_row, height) in item_heights.into_iter().skip(state.offset()) {
+        for _ in 0..height {
+            ui.hits.row_entries.push(entry_row);
+        }
+    }
 }
 
-fn draw_preview(f: &mut Frame, app: &App, area: Rect) {
-    let text = if let Some(e) = app.selected_entry() {
+fn draw_merged_list(
+    f: &mut Frame,
+    app: &App,
+    picker_input: &crate::picker::PickerInput,
+    picker_state: &crate::picker::PickerState,
+    area: Rect,
+    ui: &mut UiState,
+) {
+    let projection = app.picker_projection(picker_input, picker_state);
+    let mut items = Vec::new();
+    let mut selected_row = None;
+
+    for row in &projection.rows {
+        let is_selected = projection.selection.as_ref() == Some(&row.id);
+        if is_selected {
+            selected_row = Some(items.len());
+        }
+        let indent = "  ".repeat(row.depth);
+        let chevron = if row.disclosure {
+            if picker_state.expanded.contains(&row.id) {
+                "▾ "
+            } else {
+                "▸ "
+            }
+        } else {
+            "  "
+        };
+        let marker = if row.pinned {
+            ("◆ ", app.theme.yellow)
+        } else if row.current {
+            ("◆ ", app.theme.accent)
+        } else if row.previous {
+            ("◆ ", app.theme.red)
+        } else {
+            ("", app.theme.overlay0)
+        };
+        let mut spans = vec![
+            Span::raw(indent),
+            Span::styled(chevron, Style::default().fg(app.theme.overlay0)),
+        ];
+        if !marker.0.is_empty() {
+            spans.push(Span::styled(marker.0, Style::default().fg(marker.1)));
+        }
+        let label_style = if row.destination.is_none() {
+            Style::default()
+                .fg(app.theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(app.theme.text)
+        };
+        spans.push(Span::styled(row.label, label_style));
+        if let Some(dest) = row.destination {
+            let e = &dest.entry;
+            if e.source == Source::Workspace {
+                if let Some(wt) = &e.worktree {
+                    spans.push(Span::styled(
+                        format!(" [{wt}]"),
+                        Style::default().fg(app.theme.subtext0),
+                    ));
+                }
+            }
+            if matches!(e.source, Source::Zoxide | Source::Root | Source::Project)
+                && e.open_in.is_some()
+            {
+                spans.push(Span::styled(" [open]", Style::default().fg(app.theme.teal)));
+            }
+            if let Some(status) = entry_status(e).filter(|s| *s != "unknown") {
+                spans.push(Span::styled(
+                    format!("  {status}"),
+                    Style::default().fg(agent_status_color(&app.theme, status)),
+                ));
+            }
+        }
+        items.push(ListItem::new(Line::from(spans)));
+    }
+
+    if projection.rows.is_empty() {
+        if let Some(candidate) = app.typed_directory_candidate() {
+            items.push(ListItem::new(Line::from(vec![
+                Span::styled(
+                    "  ↵ Open directory ",
+                    Style::default()
+                        .fg(app.theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    candidate.display().to_string(),
+                    Style::default().fg(app.theme.text),
+                ),
+            ])));
+            selected_row = Some(0);
+        }
+    }
+
+    let mut state = ListState::default();
+    state.select(selected_row);
+    let block = Block::default().title(" Results ").borders(Borders::RIGHT);
+    ui.hits.list = block.inner(area);
+    ui.hits.merged_flat = projection.flat;
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(
+            Style::default()
+                .bg(app.theme.surface0)
+                .add_modifier(Modifier::BOLD),
+        )
+        .highlight_symbol("→ ");
+    f.render_stateful_widget(list, area, &mut state);
+    for row in projection.rows.iter().skip(state.offset()) {
+        ui.hits.merged_rows.push(row.id.clone());
+    }
+}
+
+fn draw_preview(f: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
+    let entry = app.selected_entry();
+    let current_key = entry.map(|e| e.key().clone());
+    if current_key != ui.preview_key {
+        ui.preview_key = current_key;
+        ui.preview_scroll = 0;
+    }
+    let text = if let Some(e) = entry {
         preview_text(app, e)
     } else {
         "No results".into()
     };
+    let block = Block::default()
+        .title(" Preview ")
+        .borders(Borders::LEFT)
+        .border_style(Style::default().fg(app.theme.surface_dim));
+    let inner = block.inner(area);
+    let wrapped_lines: usize = if inner.width == 0 {
+        text.lines().count()
+    } else {
+        let width = inner.width as usize;
+        text.split('\n')
+            .map(|line| display_width(line).max(1).div_ceil(width))
+            .sum()
+    };
+    ui.preview_max_scroll =
+        u16::try_from(wrapped_lines).unwrap_or(u16::MAX).saturating_sub(inner.height);
+    ui.preview_scroll = ui.preview_scroll.min(ui.preview_max_scroll);
     let p = Paragraph::new(text)
         .style(Style::default().fg(app.theme.text))
         .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .title(" Preview ")
-                .borders(Borders::LEFT)
-                .border_style(Style::default().fg(app.theme.surface_dim)),
-        );
+        .scroll((ui.preview_scroll, 0))
+        .block(block);
     f.render_widget(p, area);
 }
 
@@ -1128,6 +2336,12 @@ fn preview_text(app: &App, e: &Entry) -> String {
         format!("title: {}", e.title),
         format!("path: {}", e.path_text()),
     ];
+    if let Some(worktree) = &e.worktree {
+        lines.push(format!("worktree: {worktree}"));
+    }
+    if let Some(open_in) = &e.open_in {
+        lines.push(format!("open in: {open_in}"));
+    }
     if matches!(
         e.action,
         EntryAction::OpenProject | EntryAction::FocusOrCreateDir
@@ -1353,7 +2567,10 @@ mod tests {
         fn new() -> Self {
             use std::sync::atomic::{AtomicU64, Ordering};
             static NEXT: AtomicU64 = AtomicU64::new(0);
-            let directory = std::env::temp_dir().join(format!(
+            let base = std::env::temp_dir()
+                .canonicalize()
+                .unwrap_or_else(|_| std::env::temp_dir());
+            let directory = base.join(format!(
                 "s01-state-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -1466,10 +2683,17 @@ mod tests {
         fn clear(&mut self) -> io::Result<()> {
             self.step("clear")
         }
-        fn draw(&mut self, app: &App, input: &Descriptor, status: Option<&str>) -> io::Result<()> {
+        fn draw(
+            &mut self,
+            app: &App,
+            input: &Descriptor,
+            status: Option<&str>,
+            ui: &mut UiState,
+            merged: Option<(&crate::picker::PickerInput, &crate::picker::PickerState)>,
+        ) -> io::Result<()> {
             self.step("draw")?;
             self.terminal
-                .draw(|frame| draw_with_status(frame, app, input, status))
+                .draw(|frame| draw_frame(frame, app, input, status, ui, merged))
                 .unwrap();
             self.frames
                 .push((ViewState::capture(app, input), buffer_text(&self.terminal)));
@@ -1485,11 +2709,29 @@ mod tests {
                 .pop_front()
                 .ok_or_else(|| io::Error::other("test input exhausted"))
         }
-        fn confirm(&mut self, prompt: &str) -> io::Result<bool> {
-            self.prompts.push(prompt.into());
-            self.step("confirm")?;
-            Ok(false)
+        fn poll_in_persist(&self) -> bool {
+            false
         }
+    }
+
+    #[cfg(unix)]
+    fn snapshot_from_lists(lists: &[serde_json::Value; 4]) -> serde_json::Value {
+        let agents = lists[3]["result"]["agents"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        serde_json::json!({
+            "type": "session_snapshot",
+            "snapshot": {
+                "version": "0.9.0",
+                "protocol": 22,
+                "workspaces": lists[0]["result"]["workspaces"],
+                "panes": lists[1]["result"]["panes"],
+                "tabs": lists[2]["result"]["tabs"],
+                "layouts": [],
+                "agents": agents,
+            }
+        })
     }
 
     fn press(code: KeyCode) -> Event {
@@ -1527,6 +2769,91 @@ mod tests {
         )
     }
 
+    #[derive(Debug)]
+    struct OrderedInventoryRunner {
+        inner: std::sync::Arc<crate::herdr::RecordingRunner>,
+        state: std::sync::Mutex<u8>,
+        cv: std::sync::Condvar,
+    }
+
+    impl OrderedInventoryRunner {
+        fn new(inner: std::sync::Arc<crate::herdr::RecordingRunner>) -> Self {
+            Self {
+                inner,
+                state: std::sync::Mutex::new(0),
+                cv: std::sync::Condvar::new(),
+            }
+        }
+    }
+
+    impl crate::herdr::CommandRunner for OrderedInventoryRunner {
+        fn run(
+            &self,
+            spec: &crate::herdr::CommandSpec,
+        ) -> Result<Vec<u8>, crate::herdr::TransportError> {
+            let arg = spec.args.first().and_then(|s| s.to_str());
+            let is_list = spec.args.get(1).and_then(|s| s.to_str()) == Some("list");
+            if is_list {
+                match arg {
+                    Some("workspace") => {
+                        let mut step = self.state.lock().unwrap();
+                        let res = self.inner.run(spec);
+                        *step = 1;
+                        self.cv.notify_all();
+                        return res;
+                    }
+                    Some("pane") => {
+                        let mut step = self.state.lock().unwrap();
+                        let deadline = Instant::now() + Duration::from_millis(500);
+                        while *step != 1 {
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            let (next, _) = self.cv.wait_timeout(step, rem).unwrap();
+                            step = next;
+                        }
+                        let res = self.inner.run(spec);
+                        *step = 2;
+                        self.cv.notify_all();
+                        return res;
+                    }
+                    Some("tab") => {
+                        let mut step = self.state.lock().unwrap();
+                        let deadline = Instant::now() + Duration::from_millis(500);
+                        while *step != 2 {
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            let (next, _) = self.cv.wait_timeout(step, rem).unwrap();
+                            step = next;
+                        }
+                        let res = self.inner.run(spec);
+                        *step = 3;
+                        self.cv.notify_all();
+                        return res;
+                    }
+                    Some("agent") => {
+                        let mut step = self.state.lock().unwrap();
+                        let deadline = Instant::now() + Duration::from_millis(500);
+                        while *step != 3 {
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            let (next, _) = self.cv.wait_timeout(step, rem).unwrap();
+                            step = next;
+                        }
+                        let res = self.inner.run(spec);
+                        *step = 0;
+                        self.cv.notify_all();
+                        return res;
+                    }
+                    _ => {}
+                }
+            }
+            self.inner.run(spec)
+        }
+    }
+
     fn loop_app_with_invocation(
         state: &TestState,
         route: crate::herdr::Invocation,
@@ -1547,7 +2874,7 @@ mod tests {
         app.navigation = crate::navigation::NavigationContext::with_server(
             crate::navigation::server::OrdinaryServer::new(
                 route,
-                Box::new(runner.clone()),
+                Box::new(OrderedInventoryRunner::new(runner.clone())),
                 crate::herdr::Limits::default(),
             ),
         );
@@ -1573,7 +2900,13 @@ mod tests {
                     "timeout" => Reply::Hang,
                     _ => Reply::Error("unknown_method"),
                 };
-                let socket = Socket::new(vec![Reply::Result(snapshot()), reply]);
+                let lists = crate::navigation_test_support::ordinary_lists();
+                let socket = Socket::new(vec![
+                    Reply::Result(snapshot_from_lists(&lists)),
+                    Reply::Result(snapshot_from_lists(&lists)),
+                    Reply::Result(snapshot()),
+                    reply,
+                ]);
                 let state = TestState::new();
                 std::fs::write(state.0.join("pinned-entries.json"), b"[\"workspace:w43\"]")
                     .unwrap();
@@ -1587,8 +2920,6 @@ mod tests {
                     .unwrap();
                 }
                 let (mut app, runner) = loop_app(&state, Some(socket.path.clone()));
-                let lists = crate::navigation_test_support::ordinary_lists();
-                queue_lists(&runner, &lists, 4);
                 app.refresh();
                 app.query = "w43".into();
                 app.set_filter(Some(app.entries[0].source));
@@ -1596,7 +2927,6 @@ mod tests {
                 app.config.picker.preview = persist;
                 let before = ViewState::capture_default(&app);
                 let history = state.bytes();
-                queue_lists(&runner, &lists, 3);
                 app.config.notifications.enabled = true;
                 runner.replies.lock().unwrap().push_back(Ok(vec![]));
                 let mut terminal = FakeTerminal::new([
@@ -1645,17 +2975,18 @@ mod tests {
                     1
                 );
                 let requests = socket.requests.lock().unwrap();
-                assert_eq!(requests.len(), 2);
+                assert_eq!(requests.len(), 4);
                 assert_eq!(requests[0]["method"], "session.snapshot");
-                assert_eq!(requests[1]["method"], "pane.focus");
+                assert_eq!(requests[1]["method"], "session.snapshot");
+                assert_eq!(requests[2]["method"], "session.snapshot");
+                assert_eq!(requests[3]["method"], "pane.focus");
                 assert_eq!(
-                    requests[1]["params"],
+                    requests[3]["params"],
                     serde_json::json!({"pane_id":"w43:p1"})
                 );
                 let calls = runner.calls.lock().unwrap();
-                assert_eq!(calls.len(), 8);
-                assert!(calls[..7].iter().all(|call| call.args[1] == "list"));
-                assert_eq!(calls[7].args[0], "notification");
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].args[0], "notification");
                 assert!(calls
                     .iter()
                     .all(|call| call.invocation.socket.as_ref() == Some(&socket.path)));
@@ -1710,32 +3041,33 @@ mod tests {
     fn successful_focus_closes_overlay_but_side_refresh_retains_the_selected_identity() {
         use crate::navigation::server::tests::{snapshot, Reply, Socket};
         for persist in [false, true] {
-            let socket = Socket::new(vec![
+            let lists = crate::navigation_test_support::ordinary_lists();
+            let mut replies = vec![
+                Reply::Result(snapshot_from_lists(&lists)),
+                Reply::Result(snapshot_from_lists(&lists)),
                 Reply::Result(snapshot()),
                 Reply::Result(serde_json::json!({"type":"ok"})),
-            ]);
+            ];
+            if persist {
+                replies.push(Reply::Result(snapshot_from_lists(&lists)));
+            }
+            let socket = Socket::new(replies);
             let state = TestState::new();
             let (mut app, runner) = loop_app(&state, Some(socket.path.clone()));
-            let lists = crate::navigation_test_support::ordinary_lists();
-            queue_lists(&runner, &lists, 4);
             app.refresh();
             app.query = "w43".into();
             app.apply_filter();
             app.config.picker.preview = false;
             let before = ViewState::capture_default(&app);
-            queue_lists(&runner, &lists, 3);
-            if persist {
-                queue_lists(&runner, &lists, 4);
-            }
             let mut terminal = FakeTerminal::new([press(KeyCode::Enter), press(KeyCode::Esc)]);
             run_terminal(&mut app, persist, None, &mut terminal).unwrap();
             assert_eq!(terminal.frames.len(), if persist { 2 } else { 1 });
             assert_eq!(ViewState::capture_default(&app), before);
+            assert!(runner.calls.lock().unwrap().is_empty());
             assert_eq!(
-                runner.calls.lock().unwrap().len(),
-                if persist { 11 } else { 7 }
+                socket.requests.lock().unwrap().len(),
+                if persist { 5 } else { 4 }
             );
-            assert_eq!(socket.requests.lock().unwrap().len(), 2);
             assert!(terminal
                 .operations
                 .ends_with(&["raw-off", "alt-off", "cursor"]));
@@ -1782,19 +3114,36 @@ mod tests {
 
     #[test]
     fn confirmation_suspend_and_resume_failures_restore_the_terminal_without_installing_updates() {
-        for (operation, occurrence) in [
-            ("raw-off", 1),
-            ("alt-off", 1),
-            ("cursor", 1),
-            ("confirm", 1),
-            ("raw-on", 2),
-            ("alt-on", 2),
-            ("clear", 1),
-        ] {
+        // In-TUI confirmation modal: declining with 'n' never suspends or mutates.
+        {
             let state = TestState::new();
             let (mut app, runner) = loop_app(&state, None);
             app.update_available = Some("test-only-never-installed".into());
-            let mut terminal = FakeTerminal::new([press(KeyCode::F(5))]);
+            let mut terminal = FakeTerminal::new([
+                press(KeyCode::F(5)),
+                press(KeyCode::Char('n')),
+                press(KeyCode::Esc),
+            ]);
+            run_terminal(&mut app, false, None, &mut terminal).unwrap();
+            assert!(terminal.frames[1]
+                .1
+                .contains("Update Herdr Navigator to vtest-only-never-installed?"));
+            assert_eq!(
+                terminal
+                    .operations
+                    .iter()
+                    .filter(|op| **op == "raw-off")
+                    .count(),
+                1
+            );
+            assert!(runner.calls.lock().unwrap().is_empty());
+        }
+        for (operation, occurrence) in [("raw-off", 1), ("alt-off", 1), ("cursor", 1)] {
+            let state = TestState::new();
+            let (mut app, runner) = loop_app(&state, None);
+            app.update_available = Some("test-only-never-installed".into());
+            let mut terminal =
+                FakeTerminal::new([press(KeyCode::F(5)), press(KeyCode::Char('y'))]);
             terminal.failures.push((operation, occurrence));
             assert_eq!(
                 run_terminal(&mut app, false, None, &mut terminal)
@@ -1877,7 +3226,7 @@ mod tests {
             app.navigation = crate::navigation::NavigationContext::with_server(
                 crate::navigation::server::OrdinaryServer::new(
                     route,
-                    Box::new(runner.clone()),
+                    Box::new(OrderedInventoryRunner::new(runner.clone())),
                     crate::herdr::Limits::default(),
                 ),
             );
@@ -2233,7 +3582,8 @@ mod tests {
 
     #[test]
     fn close_confirmation_failure_and_decline_restore_without_closing_a_workspace() {
-        for failure in [None, Some(("confirm", 1)), Some(("clear", 1))] {
+        // In-TUI confirmation modal: Ctrl+X opens the modal without suspending, and Esc/n cancels.
+        for cancel in [KeyCode::Esc, KeyCode::Char('n')] {
             let state = TestState::new();
             let (mut app, runner) =
                 loop_app(&state, Some(state.0.join("must-not-be-contacted.sock")));
@@ -2262,13 +3612,19 @@ mod tests {
             let before = ViewState::capture_default(&app);
             let mut terminal = FakeTerminal::new([
                 Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+                press(cancel),
                 press(KeyCode::Esc),
             ]);
-            terminal.failures.extend(failure);
-            let result = run_terminal(&mut app, false, None, &mut terminal);
-            assert_eq!(result.is_err(), failure.is_some());
-            assert_eq!(terminal.prompts.len(), 1);
-            assert!(terminal.prompts[0].starts_with("Close workspace"));
+            run_terminal(&mut app, false, None, &mut terminal).unwrap();
+            assert!(terminal.frames[1].1.contains("Close workspace"));
+            assert_eq!(
+                terminal
+                    .operations
+                    .iter()
+                    .filter(|op| **op == "raw-off")
+                    .count(),
+                1
+            );
             assert!(terminal
                 .operations
                 .ends_with(&["raw-off", "alt-off", "cursor"]));
@@ -3416,8 +4772,8 @@ mod tests {
             let mut refresh_app = App::for_test(refresh_config, Theme::load(false));
             let text = merged_help_text(&mut refresh_app, crate::keymap::Focus::Browse, false);
             assert!(!text.contains(label), "Refresh leaked {label}:\n{text}");
-            assert!(!text.to_ascii_lowercase().contains("refresh"));
-            assert!(!text.contains("F8"));
+            assert!(text.to_ascii_lowercase().contains("refresh"));
+            assert!(text.contains("F8"));
 
             let mut update_config = Config::default();
             set_merged_key(&mut update_config, &command, "f5");
@@ -4427,5 +5783,243 @@ mod tests {
         ));
         assert!(machine.action().unwrap().unavailable.is_some());
         assert!(runner.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn error_clears_on_next_nav_key() {
+        let state = TestState::new();
+        let (mut app, _) = loop_app(&state, None);
+        let mut row = entry(Source::Integration, "test command");
+        row.action = EntryAction::RunCommand {
+            command: "exit 7".into(),
+            timeout_ms: 100,
+            notify_success: false,
+            notify_error: false,
+        };
+        let row2 = entry(Source::Root, "other");
+        app.entries = vec![row, row2];
+        app.prepare_actions();
+        app.apply_filter();
+        let mut terminal = FakeTerminal::new([
+            press(KeyCode::Enter),
+            press(KeyCode::Down),
+            press(KeyCode::Esc),
+        ]);
+        run_terminal(&mut app, false, None, &mut terminal).unwrap();
+        assert!(terminal.frames[1].1.contains("Open failed:"));
+        assert!(!terminal.frames[2].1.contains("Open failed:"));
+    }
+
+    #[test]
+    fn long_error_wraps() {
+        let state = TestState::new();
+        let (app, _) = loop_app(&state, None);
+        let descriptor = InputState::legacy(&app.config.picker, &app.query).descriptor();
+        let long_msg = "Open failed: ".to_string() + &"very-long-diagnostic-token ".repeat(8);
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal
+            .draw(|frame| draw_with_status(frame, &app, &descriptor, Some(&long_msg)))
+            .unwrap();
+        let text = buffer_text(&terminal);
+        let error_lines = text
+            .lines()
+            .filter(|line| line.contains("Open failed:") || line.contains("very-long-diagnostic-token"))
+            .count();
+        assert!(error_lines >= 2, "expected wrapped error lines:\n{text}");
+    }
+
+    #[test]
+    fn stale_generation_discarded() {
+        let state = TestState::new();
+        let (mut app, _) = loop_app(&state, None);
+        app.config.sources.panes = false;
+        let mut session = TuiInputSession::legacy(&app);
+        let scope = app.navigation.scope().clone();
+        let mut collected = crate::app::collect_refresh_snapshot(
+            &app.start_refresh_inputs(),
+            app.navigation.server(),
+        );
+        collected.roots = vec![entry(Source::Root, "stale-root")];
+        collected.diagnostics = vec!["stale-diag".into()];
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send((1, scope, collected)).unwrap();
+        let mut rx_opt = Some(rx);
+        // Current generation is 2, so generation 1 must be discarded.
+        assert!(!apply_refresh_result(&mut app, &mut session, 2, &mut rx_opt));
+        assert!(rx_opt.is_none());
+        assert!(app.entries.is_empty());
+        assert!(app.collector_diagnostics.is_empty());
+    }
+
+    #[test]
+    fn side_poll_skips_while_in_flight() {
+        let state = TestState::new();
+        let (mut app, _) = loop_app(&state, None);
+        let mut session = TuiInputSession::legacy(&app);
+        let (_tx, rx) = std::sync::mpsc::channel::<(
+            u64,
+            crate::model::ServerScope,
+            crate::app::CollectedRefresh,
+        )>();
+        let mut rx_opt = Some(rx);
+        // Channel is empty (in-flight), so apply_refresh_result leaves rx_opt = Some(_).
+        assert!(!apply_refresh_result(&mut app, &mut session, 1, &mut rx_opt));
+        assert!(rx_opt.is_some());
+    }
+
+    #[test]
+    fn merged_presentation_activates_tree_rendering() {
+        let state = TestState::new();
+        let (mut app, runner) = loop_app(&state, None);
+        app.config.picker.presentation = crate::config::Presentation::Merged;
+        let lists = crate::navigation_test_support::ordinary_lists();
+        queue_lists(&runner, &lists, 4);
+        app.refresh();
+        let session = TuiInputSession::for_app(&app);
+        assert!(session.merged.is_some());
+        let (picker_input, picker_state) = session.merged.as_ref().unwrap();
+        let mut ui = UiState::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_frame(
+                    frame,
+                    &app,
+                    &session.descriptor(),
+                    None,
+                    &mut ui,
+                    Some((picker_input, picker_state)),
+                )
+            })
+            .unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains("▾ ") || text.contains("▸ "), "expected tree chevrons:\n{text}");
+    }
+
+    #[test]
+    fn cursor_uses_display_width_for_cjk() {
+        let state = TestState::new();
+        let (mut app, _) = loop_app(&state, None);
+        app.query = "日本語".into();
+        let input_state = InputState::legacy(&app.config.picker, &app.query);
+        let descriptor = input_state.descriptor();
+        let mut ui = UiState::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| draw_frame(frame, &app, &descriptor, None, &mut ui, None))
+            .unwrap();
+        // "query " is 6 cells; "日本語" is 6 display cells (3 chars * 2 width).
+        let pos = terminal.get_cursor_position().unwrap();
+        assert_eq!(pos.x, 12);
+    }
+
+    #[test]
+    fn help_scroll_clamped() {
+        let state = TestState::new();
+        let (app, _) = loop_app(&state, None);
+        let input_state = InputState::legacy(&app.config.picker, &app.query);
+        let mut descriptor = input_state.descriptor();
+        descriptor.help = true;
+        let mut ui = UiState {
+            help_scroll: 999,
+            ..UiState::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal
+            .draw(|frame| draw_frame(frame, &app, &descriptor, None, &mut ui, None))
+            .unwrap();
+        assert!(ui.help_scroll <= ui.help_max_scroll);
+    }
+
+    #[test]
+    fn click_maps_to_row_after_resize() {
+        let state = TestState::new();
+        let (mut app, _) = loop_app(&state, None);
+        app.config.picker.detailed_rows = false;
+        app.entries = vec![
+            entry(Source::Root, "first"),
+            entry(Source::Root, "second"),
+            entry(Source::Root, "third"),
+        ];
+        app.apply_filter();
+        assert_eq!(app.selected, 0);
+
+        let mut terminal = FakeTerminal::new([
+            Event::Resize(120, 20),
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                // rows[0] is y=0..4, list block title is y=4, inner starts at y=5: y=5 is group header, y=6 is row 0, y=7 is row 1.
+                row: 7,
+                modifiers: KeyModifiers::NONE,
+            }),
+            press(KeyCode::Esc),
+        ]);
+        run_terminal(&mut app, false, None, &mut terminal).unwrap();
+        assert_eq!(app.selected, 1);
+    }
+
+    #[test]
+    fn merged_selection_commits_displayed_token_and_targets_exact_workspace_on_close() {
+        let state = TestState::new();
+        let (mut app, runner) =
+            loop_app(&state, Some(state.0.join("must-not-be-contacted.sock")));
+        app.config.picker.presentation = crate::config::Presentation::Merged;
+        app.config.picker.confirm_close_workspace = false;
+        app.config.sources.open_workspaces = true;
+        app.config.sources.panes = false;
+        app.config.sources.agents = false;
+        let owner = crate::model::LiveTarget::new(
+            LiveIdentity::new(
+                app.navigation.scope(),
+                ObjectKind::Workspace,
+                "picker-owner",
+            )
+            .unwrap(),
+            None,
+            None,
+        )
+        .unwrap();
+        app.navigation.set_picker_owner(owner).unwrap();
+        queue_lists(
+            &runner,
+            &crate::navigation_test_support::ordinary_lists(),
+            3,
+        );
+        app.refresh();
+
+        // Queue responses for close_selected_workspace: pre-close revalidation (3 list calls)
+        // + workspace close + post-close refresh (3 list calls).
+        queue_lists(
+            &runner,
+            &crate::navigation_test_support::ordinary_lists(),
+            3,
+        );
+        runner.replies.lock().unwrap().push_back(Ok(Vec::new()));
+        queue_lists(
+            &runner,
+            &crate::navigation_test_support::ordinary_lists(),
+            3,
+        );
+
+        let mut terminal = FakeTerminal::new([
+            // Move down from heading to the first workspace row in merged mode.
+            press(KeyCode::Down),
+            press(KeyCode::Down),
+            Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL)),
+            press(KeyCode::Esc),
+            press(KeyCode::Esc),
+        ]);
+        run_terminal(&mut app, false, None, &mut terminal).unwrap();
+
+        let calls = runner.calls.lock().unwrap();
+        let close_call = calls
+            .iter()
+            .find(|args| args.args.iter().any(|arg| arg == "close"))
+            .expect("expected close mutation call");
+        assert!(
+            close_call.args.iter().any(|arg| arg == "w41"),
+            "expected close to target w41, got {close_call:?}"
+        );
     }
 }

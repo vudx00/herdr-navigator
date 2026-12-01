@@ -449,6 +449,34 @@ fn best_field(
         })
         .max()
 }
+pub(crate) fn agent_status_bonus(status: &str) -> u8 {
+    let status = status.to_lowercase();
+    if ["block", "fail", "error"]
+        .iter()
+        .any(|needle| status.contains(needle))
+    {
+        4
+    } else if ["need", "attention", "review", "request", "question", "wait"]
+        .iter()
+        .any(|needle| status.contains(needle))
+    {
+        3
+    } else if status.contains("done") || status.contains("complete") {
+        2
+    } else if status.contains("work") || status.contains("run") {
+        1
+    } else {
+        0
+    }
+}
+
+fn entry_agent_status_bonus(entry: &Entry) -> u8 {
+    entry
+        .agent
+        .as_ref()
+        .map_or(0, |agent| agent_status_bonus(&agent.status))
+}
+
 fn semantic_order(entry: &Entry) -> u8 {
     match entry.destination_kind() {
         DestinationKind::Workspace => 0,
@@ -497,6 +525,9 @@ pub(crate) fn search_project<'a>(
                         .pinned
                         .contains(b.entry.key())
                         .cmp(&input.pinned.contains(a.entry.key()))
+                })
+                .then_with(|| {
+                    entry_agent_status_bonus(&b.entry).cmp(&entry_agent_status_bonus(&a.entry))
                 })
                 .then_with(|| {
                     ranking
@@ -735,5 +766,60 @@ fn destination_row<'a>(
         current: eligible && state.current.as_ref() == Some(d.entry.key()),
         pinned: eligible && input.pinned.contains(d.entry.key()),
         previous: eligible && input.previous.as_ref() == Some(d.entry.key()),
+    }
+}
+
+#[cfg(test)]
+mod agent_priority_tests {
+    use super::*;
+    use crate::navigation_test_support::FixtureClient;
+
+    #[test]
+    fn merged_search_ranks_blocked_agent_first() {
+        let mut input = FixtureClient::sample().picker_input();
+        input.pinned.clear();
+        let template_agent = input
+            .destinations
+            .iter()
+            .find_map(|d| d.entry.agent.clone())
+            .expect("sample fixture has an agent");
+        for d in &mut input.destinations {
+            d.entry.agent = None;
+        }
+        let mut pane_indices = input
+            .destinations
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.eligible && d.entry.destination_kind() == DestinationKind::Pane)
+            .map(|(i, _)| i);
+        let idle_idx = pane_indices.next().expect("idle pane");
+        let working_idx = pane_indices.next().expect("working pane");
+        let blocked_idx = pane_indices.next().expect("blocked pane");
+
+        for (idx, status, title) in [
+            (idle_idx, "idle", "alpha"),
+            (working_idx, "working", "beta"),
+            (blocked_idx, "blocked", "zeta"),
+        ] {
+            let mut agent = template_agent.clone();
+            agent.status = status.into();
+            input.destinations[idx].entry.data.agent = Some(agent);
+            input.destinations[idx].entry.data.title = title.into();
+        }
+
+        let idle_id = input.destinations[idle_idx].entry.key().clone();
+        let working_id = input.destinations[working_idx].entry.key().clone();
+        let blocked_id = input.destinations[blocked_idx].entry.key().clone();
+
+        let state = PickerState::new(&input);
+        let ranking = PickerConfig::default();
+        let projection = search_project(&input, &state, "@", &ranking);
+        let ids: Vec<_> = projection
+            .rows
+            .iter()
+            .filter_map(|row| row.destination.map(|d| d.entry.key().clone()))
+            .collect();
+
+        assert_eq!(ids, vec![blocked_id, working_id, idle_id]);
     }
 }

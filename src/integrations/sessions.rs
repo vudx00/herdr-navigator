@@ -26,10 +26,20 @@ struct ListedSession {
     session_dir: Option<String>,
 }
 
+#[cfg(test)]
 pub(crate) fn collect_sessions(config: &Config) -> Vec<Entry> {
+    collect_sessions_with_diagnostic(config).0
+}
+
+pub(crate) fn collect_sessions_with_diagnostic(
+    config: &Config,
+) -> (Vec<Entry>, Option<&'static str>) {
     let mut entries = Vec::new();
+    let mut diagnostic = None;
     if config.sessions.local {
-        entries.extend(collect_local_sessions());
+        let (local_entries, local_diagnostic) = collect_local_sessions_with_diagnostic();
+        entries.extend(local_entries);
+        diagnostic = local_diagnostic;
     }
     entries.extend(
         config
@@ -47,7 +57,7 @@ pub(crate) fn collect_sessions(config: &Config) -> Vec<Entry> {
             })
             .map(manual_session_entry),
     );
-    entries
+    (entries, diagnostic)
 }
 
 pub(crate) fn collect_remotes(config: &Config) -> Vec<Entry> {
@@ -59,18 +69,25 @@ pub(crate) fn collect_remotes(config: &Config) -> Vec<Entry> {
         .collect()
 }
 
-fn collect_local_sessions() -> Vec<Entry> {
-    let json = herdr_json(["session", "list", "--json"]).unwrap_or(Value::Null);
-    let list: SessionList = serde_json::from_value(json.clone())
-        .or_else(|_| {
-            serde_json::from_value(json.pointer("/result").cloned().unwrap_or(Value::Null))
-        })
-        .unwrap_or(SessionList { sessions: vec![] });
-    list.sessions
+pub(crate) fn collect_local_sessions_with_diagnostic() -> (Vec<Entry>, Option<&'static str>) {
+    let Ok(json) = herdr_json(["session", "list", "--json"]) else {
+        return (Vec::new(), Some("sessions: discovery failed"));
+    };
+    let list = serde_json::from_value::<SessionList>(json.clone()).or_else(|_| {
+        serde_json::from_value::<SessionList>(
+            json.pointer("/result").cloned().unwrap_or(Value::Null),
+        )
+    });
+    let Ok(list) = list else {
+        return (Vec::new(), Some("sessions: discovery failed"));
+    };
+    let entries = list
+        .sessions
         .into_iter()
         .filter(|session| !session.name.trim().is_empty())
         .map(local_session_entry)
-        .collect()
+        .collect();
+    (entries, None)
 }
 
 fn local_session_entry(session: ListedSession) -> Entry {

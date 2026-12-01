@@ -3,7 +3,7 @@ use std::{sync::Mutex, time::Instant};
 
 use serde::{de::DeserializeOwned, Deserialize};
 
-use super::inventory::{AgentRecord, PaneRecord, TabRecord, WorkspaceRecord};
+use super::inventory::{AgentRecord, PaneRecord, RawInventory, TabRecord, WorkspaceRecord};
 use serde_json::{json, Value};
 
 use crate::{
@@ -12,6 +12,8 @@ use crate::{
     },
     model::{LiveTarget, ObjectKind, ServerScope},
 };
+
+const SUPPORTED_PROTOCOL: u32 = 22;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Capability {
@@ -149,6 +151,116 @@ impl OrdinaryServer {
     pub(crate) fn agents(&self) -> Result<Vec<AgentRecord>, TransportError> {
         self.list("agent", "agents")
     }
+    #[allow(dead_code)]
+    pub(crate) fn snapshot_inventory(&self, include_agents: bool) -> Result<RawInventory, TransportError> {
+        let deadline = Instant::now() + self.limits.deadline;
+        let response = self.request(
+            "session.snapshot",
+            json!({}),
+            "session_snapshot",
+            self.limits.stdout,
+            deadline,
+        )?;
+        let snapshot = &response["result"]["snapshot"];
+        validate_snapshot(snapshot)?;
+        let version = (
+            snapshot["version"]
+                .as_str()
+                .ok_or_else(malformed)?
+                .to_owned(),
+            snapshot["protocol"].as_u64().ok_or_else(malformed)?,
+        );
+        {
+            let mut observed = self
+                .observed_version
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if observed.as_ref().is_some_and(|old| old != &version) {
+                return Err(TransportError::new(
+                    Failure::ServerChanged,
+                    MutationOutcome::NotSent,
+                ));
+            }
+            *observed = Some(version);
+        }
+        if snapshot["protocol"] == SUPPORTED_PROTOCOL {
+            let mut capabilities = self
+                .focus_capabilities
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for capability in capabilities.iter_mut() {
+                if *capability == Capability::Unknown {
+                    *capability = Capability::Supported;
+                }
+            }
+        }
+        let workspaces: Vec<WorkspaceRecord> =
+            serde_json::from_value(snapshot["workspaces"].clone()).map_err(|_| malformed())?;
+        let tabs: Vec<TabRecord> =
+            serde_json::from_value(snapshot["tabs"].clone()).map_err(|_| malformed())?;
+        let panes: Vec<PaneRecord> =
+            serde_json::from_value(snapshot["panes"].clone()).map_err(|_| malformed())?;
+        let agents = if include_agents {
+            let rows: Vec<AgentRecord> =
+                serde_json::from_value(snapshot["agents"].clone()).map_err(|_| malformed())?;
+            Some(Ok(rows))
+        } else {
+            None
+        };
+        check_deadline(deadline, MutationOutcome::Unknown)?;
+        Ok(RawInventory {
+            workspaces: Ok(workspaces),
+            tabs: Ok(tabs),
+            panes: Ok(panes),
+            agents,
+            from_snapshot: true,
+        })
+    }
+    #[allow(dead_code)]
+    pub(crate) fn read_inventory_via_cli(&self, include_agents: bool) -> RawInventory {
+        std::thread::scope(|scope| {
+            let workspaces = scope.spawn(|| self.workspaces());
+            let tabs = scope.spawn(|| self.tabs());
+            let panes = scope.spawn(|| self.panes());
+            let agents = include_agents.then(|| scope.spawn(|| self.agents()));
+
+            fn join_err<T>() -> Result<T, TransportError> {
+                Err(TransportError::new(Failure::Io, MutationOutcome::Unknown))
+            }
+
+            RawInventory {
+                workspaces: workspaces.join().unwrap_or_else(|_| join_err()),
+                tabs: tabs.join().unwrap_or_else(|_| join_err()),
+                panes: panes.join().unwrap_or_else(|_| join_err()),
+                agents: agents.map(|handle| handle.join().unwrap_or_else(|_| join_err())),
+                from_snapshot: false,
+            }
+        })
+    }
+    #[allow(dead_code)]
+    pub(crate) fn read_inventory(&self, include_agents: bool) -> RawInventory {
+        let socket_exists = self
+            .route
+            .socket
+            .as_deref()
+            .is_some_and(std::path::Path::exists);
+        if !socket_exists {
+            return self.read_inventory_via_cli(include_agents);
+        }
+        match self.snapshot_inventory(include_agents) {
+            Ok(inventory) => inventory,
+            Err(error) if should_fallback_to_cli(&error) => {
+                self.read_inventory_via_cli(include_agents)
+            }
+            Err(error) => RawInventory {
+                workspaces: Err(error.clone()),
+                tabs: Err(error.clone()),
+                panes: Err(error.clone()),
+                agents: include_agents.then_some(Err(error)),
+                from_snapshot: true,
+            },
+        }
+    }
     fn list<T: DeserializeOwned>(&self, kind: &str, field: &str) -> Result<Vec<T>, TransportError> {
         let deadline = Instant::now() + self.limits.deadline;
         let bytes = self
@@ -239,7 +351,7 @@ impl OrdinaryServer {
                 }
                 *observed = Some(version);
             }
-            if snapshot["version"] == "0.9.0" && snapshot["protocol"] == 22 {
+            if snapshot["protocol"] == SUPPORTED_PROTOCOL {
                 let mut capabilities = self
                     .focus_capabilities
                     .lock()
@@ -315,6 +427,17 @@ impl OrdinaryServer {
         let response = response(&bytes, Some(&id), expected)?;
         check_deadline(deadline, MutationOutcome::Unknown)?;
         Ok(response)
+    }
+}
+fn should_fallback_to_cli(error: &TransportError) -> bool {
+    match &error.cause {
+        Failure::Unsupported => true,
+        Failure::Io => error.outcome == MutationOutcome::NotSent,
+        Failure::ServerRejected { code } => matches!(
+            code.as_str(),
+            "unknown_method" | "unsupported_method" | "method_not_found"
+        ),
+        _ => false,
     }
 }
 fn check_deadline(deadline: Instant, outcome: MutationOutcome) -> Result<(), TransportError> {
@@ -485,6 +608,13 @@ fn validate_row(row: &Value, kind: &str) -> Result<(), TransportError> {
     if let Some(session) = row.get("agent_session").filter(|v| !v.is_null()) {
         serde_json::from_value::<super::inventory::AgentSession>(session.clone())
             .map_err(|_| malformed())?;
+    }
+    if kind == "workspace"
+        && row
+            .get("worktree")
+            .is_some_and(|v| !v.is_null() && !v.is_object())
+    {
+        return Err(malformed());
     }
     Ok(())
 }
@@ -710,11 +840,17 @@ pub(crate) mod tests {
     impl Socket {
         pub(crate) fn new(replies: Vec<Reply>) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
-            let path = std::env::temp_dir().join(format!(
-                "n04-{}-{}.sock",
+            let name = format!(
+                "hn-{}-{}.sock",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+            );
+            let candidate = std::env::temp_dir().join(&name);
+            let path = if candidate.as_os_str().len() > 90 {
+                PathBuf::from("/tmp").join(name)
+            } else {
+                candidate
+            };
             let listener = UnixListener::bind(&path).unwrap();
             listener.set_nonblocking(true).unwrap();
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -945,9 +1081,34 @@ pub(crate) mod tests {
         }
         assert!(runner.calls.lock().unwrap().is_empty());
     }
+    // Protocol 22 gates focus mutations across Herdr versions rather than pinning 0.9.0.
     #[test]
-    fn mismatched_version_or_protocol_never_enables_mutations() {
-        for (version, protocol) in [("0.7.3", 22), ("0.9.0", 21), ("0.10.0", 22)] {
+    fn protocol_22_enables_mutations_for_any_version() {
+        for (version, protocol) in [("0.9.0", 22), ("0.9.3", 22), ("0.10.0", 22), ("1.0.0", 22)] {
+            let mut result = snapshot();
+            result["snapshot"]["version"] = version.into();
+            result["snapshot"]["protocol"] = protocol.into();
+            let socket = Socket::new(vec![
+                Reply::Result(result),
+                Reply::Result(json!({"type":"ok"})),
+            ]);
+            let mut context = NavigationContext::with_server(socket.server(Limits::default()));
+            let scope = context.scope().clone();
+            context.focus(&target(&scope, ObjectKind::Pane)).unwrap();
+            assert_eq!(
+                context.server().capability(ObjectKind::Pane),
+                Capability::Supported
+            );
+            assert_eq!(context.scope(), &scope);
+            let requests = socket.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["method"], "session.snapshot");
+            assert_eq!(requests[1]["method"], "pane.focus");
+        }
+    }
+    #[test]
+    fn other_protocols_never_enable_mutations() {
+        for (version, protocol) in [("0.9.0", 21), ("0.9.0", 23)] {
             let mut result = snapshot();
             result["snapshot"]["version"] = version.into();
             result["snapshot"]["protocol"] = protocol.into();
@@ -957,15 +1118,37 @@ pub(crate) mod tests {
             assert_eq!(
                 context
                     .focus(&target(&scope, ObjectKind::Pane))
-                    .unwrap_err()
-                    .outcome,
-                MutationOutcome::NotSent
+                    .unwrap_err(),
+                TransportError::new(Failure::Unsupported, MutationOutcome::NotSent)
             );
             assert_eq!(
                 context.server().capability(ObjectKind::Pane),
                 Capability::Unknown
             );
             assert_eq!(context.scope(), &scope);
+            assert_eq!(socket.requests.lock().unwrap().len(), 1);
+        }
+        let mut missing_protocol = snapshot();
+        missing_protocol["snapshot"]
+            .as_object_mut()
+            .unwrap()
+            .remove("protocol");
+        let mut invalid_protocol = snapshot();
+        invalid_protocol["snapshot"]["protocol"] = "22".into();
+        for bad in [missing_protocol, invalid_protocol] {
+            let socket = Socket::new(vec![Reply::Result(bad)]);
+            let mut context = NavigationContext::with_server(socket.server(Limits::default()));
+            let scope = context.scope().clone();
+            assert_eq!(
+                context
+                    .focus(&target(&scope, ObjectKind::Pane))
+                    .unwrap_err(),
+                TransportError::new(Failure::Malformed, MutationOutcome::NotSent)
+            );
+            assert_eq!(
+                context.server().capability(ObjectKind::Pane),
+                Capability::Unknown
+            );
             assert_eq!(socket.requests.lock().unwrap().len(), 1);
         }
     }
@@ -1288,5 +1471,154 @@ pub(crate) mod tests {
         );
         assert_eq!(socket.requests.lock().unwrap().len(), 3);
         assert_ne!(context.scope(), &old_scope);
+    }
+
+    #[test]
+    fn snapshot_returns_all_rows() {
+        let snap = json!({
+            "type": "session_snapshot",
+            "snapshot": {
+                "version": "0.9.0",
+                "protocol": 22,
+                "workspaces": [
+                    {
+                        "workspace_id": "w1",
+                        "number": 1,
+                        "label": "main",
+                        "focused": true,
+                        "pane_count": 1,
+                        "tab_count": 1,
+                        "active_tab_id": "w1:t1",
+                        "agent_status": "working",
+                        "worktree": {
+                            "branch": "feat/snapshot",
+                            "repo_root": "/tmp/repo"
+                        }
+                    }
+                ],
+                "tabs": [
+                    {
+                        "tab_id": "w1:t1",
+                        "workspace_id": "w1",
+                        "number": 1,
+                        "label": "1",
+                        "focused": true,
+                        "pane_count": 1,
+                        "agent_status": "working"
+                    }
+                ],
+                "panes": [
+                    {
+                        "pane_id": "w1:p1",
+                        "workspace_id": "w1",
+                        "tab_id": "w1:t1",
+                        "terminal_id": "term1",
+                        "revision": 7,
+                        "focused": true,
+                        "agent_status": "working",
+                        "label": "Editor",
+                        "cwd": "/tmp/repo"
+                    }
+                ],
+                "layouts": [],
+                "agents": [
+                    {
+                        "pane_id": "w1:p1",
+                        "workspace_id": "w1",
+                        "tab_id": "w1:t1",
+                        "terminal_id": "term1",
+                        "revision": 7,
+                        "focused": true,
+                        "agent_status": "working",
+                        "agent": "claude",
+                        "name": "Claude"
+                    }
+                ]
+            }
+        });
+        let socket = Socket::new(vec![Reply::Result(snap)]);
+        let server = socket.server(Limits::default());
+        let raw = server.snapshot_inventory(true).unwrap();
+        assert!(raw.from_snapshot);
+        let workspaces = raw.workspaces.unwrap();
+        assert_eq!(workspaces.len(), 1);
+        assert_eq!(workspaces[0].workspace_id, "w1");
+        assert_eq!(
+            workspaces[0].worktree,
+            Some(json!({"branch": "feat/snapshot", "repo_root": "/tmp/repo"}))
+        );
+        let tabs = raw.tabs.unwrap();
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].tab_id, "w1:t1");
+        let panes = raw.panes.unwrap();
+        assert_eq!(panes.len(), 1);
+        assert_eq!(panes[0].pane_id, "w1:p1");
+        let agents = raw.agents.unwrap().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(agents[0].pane_id, "w1:p1");
+        assert_eq!(socket.requests.lock().unwrap().len(), 1);
+        assert_eq!(server.capability(ObjectKind::Pane), Capability::Supported);
+    }
+
+    #[test]
+    fn snapshot_error_never_leaks_socket_path() {
+        let secret_path = "/tmp/herdr-secret-Local-socket-path-12345.sock";
+        let mut route = crate::herdr::invocation();
+        route.socket = Some(PathBuf::from(secret_path));
+        let server = OrdinaryServer::new(
+            route,
+            Box::new(RecordingRunner::default()),
+            Limits::default(),
+        );
+        let err = server.snapshot_inventory(true).unwrap_err();
+        let display = err.to_string();
+        assert!(!display.contains(secret_path), "leaked path: {display}");
+        assert!(!display.contains("Local"), "leaked Local: {display}");
+
+        let socket = Socket::new(vec![Reply::Bytes(b"not-json\n".to_vec())]);
+        let socket_path = socket.path.display().to_string();
+        let err = socket.server(Limits::default()).snapshot_inventory(true).unwrap_err();
+        let display = err.to_string();
+        assert!(!display.contains(&socket_path), "leaked path: {display}");
+        assert!(!display.contains("Local"), "leaked Local: {display}");
+    }
+
+    #[test]
+    fn cli_fallback_reads_in_parallel() {
+        #[derive(Debug)]
+        struct BarrierRunner {
+            barrier: std::sync::Barrier,
+            lists: [Value; 4],
+        }
+        impl crate::herdr::CommandRunner for BarrierRunner {
+            fn run(&self, spec: &crate::herdr::CommandSpec) -> Result<Vec<u8>, TransportError> {
+                self.barrier.wait();
+                let kind = spec.args.first().and_then(|s| s.to_str()).unwrap_or("");
+                let idx = match kind {
+                    "workspace" => 0,
+                    "pane" => 1,
+                    "tab" => 2,
+                    "agent" => 3,
+                    _ => unreachable!("unexpected command: {:?}", spec.args),
+                };
+                Ok(serde_json::to_vec(&self.lists[idx]).unwrap())
+            }
+        }
+
+        let runner = BarrierRunner {
+            barrier: std::sync::Barrier::new(4),
+            lists: crate::navigation_test_support::ordinary_lists(),
+        };
+        let server = OrdinaryServer::new(
+            crate::herdr::invocation(),
+            Box::new(runner),
+            Limits::default(),
+        );
+        let raw = server.read_inventory_via_cli(true);
+        assert!(!raw.from_snapshot);
+        assert_eq!(raw.workspaces.unwrap().len(), 2);
+        assert_eq!(raw.panes.unwrap().len(), 1);
+        assert_eq!(raw.tabs.unwrap().len(), 1);
+        assert_eq!(raw.agents.unwrap().unwrap().len(), 1);
     }
 }

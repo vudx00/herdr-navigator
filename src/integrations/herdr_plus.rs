@@ -11,25 +11,37 @@ use crate::{
     paths::{expand_path, herdr_plus_projects_dir, OwnedPath},
 };
 
-pub(crate) fn collect_projects() -> Vec<Entry> {
+pub(crate) fn collect_projects_with_diagnostic() -> (Vec<Entry>, Option<&'static str>) {
+    collect_projects_from_dir_with_diagnostic(&herdr_plus_projects_dir())
+}
+
+fn collect_projects_from_dir_with_diagnostic(dir: &Path) -> (Vec<Entry>, Option<&'static str>) {
     let mut out = Vec::new();
-    let dir = herdr_plus_projects_dir();
-    let Ok(read) = fs::read_dir(dir) else {
-        return out;
+    let read = match fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (out, None),
+        Err(_) => return (out, Some("projects: directory could not be read")),
     };
-    for file in read.flatten() {
+    let mut had_error = false;
+    for entry in read {
+        let Ok(file) = entry else {
+            had_error = true;
+            continue;
+        };
         let path = file.path();
         if path.extension().and_then(|s| s.to_str()) != Some("toml") {
             continue;
         }
         let Ok(project) = load_project_file(&path) else {
+            had_error = true;
             continue;
         };
         if !project.working_dir.trim().is_empty() {
             out.push(project_entry(&path, project));
         }
     }
-    out
+    let diagnostic = had_error.then_some("projects: some templates failed to load");
+    (out, diagnostic)
 }
 
 fn project_entry(path: &Path, project: Project) -> Entry {
@@ -431,5 +443,51 @@ command = "tail"
             project_entry(Path::new("first.toml"), changed).key()
         );
         assert!(quick_actions_entry().path.is_none());
+    }
+
+    #[test]
+    fn collect_projects_reports_sanitized_diagnostics_on_errors() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let unique = format!(
+            "herdr-navigator-projects-diag-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let base = env::temp_dir().join(unique);
+
+        // Missing directory is not an error.
+        let (entries, diag) = collect_projects_from_dir_with_diagnostic(&base);
+        assert!(entries.is_empty());
+        assert_eq!(diag, None);
+
+        // Invalid template produces a sanitized diagnostic while still loading valid ones.
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("broken.toml"), "not = [valid").unwrap();
+        fs::write(
+            base.join("valid.toml"),
+            "name = \"Valid\"\nworking_dir = \"/tmp\"\n",
+        )
+        .unwrap();
+        let (entries, diag) = collect_projects_from_dir_with_diagnostic(&base);
+        assert_eq!(entries.len(), 1);
+        let diag = diag.expect("expected diagnostic for broken template");
+        assert!(!diag.contains('/'));
+        assert!(!diag.contains(".sock"));
+        assert!(!diag.contains("Local"));
+
+        // Non-directory path returns a sanitized read error diagnostic.
+        let file_path = base.join("broken.toml");
+        let (entries, diag) = collect_projects_from_dir_with_diagnostic(&file_path);
+        assert!(entries.is_empty());
+        let diag = diag.expect("expected diagnostic for unreadable directory");
+        assert!(!diag.contains('/'));
+        assert!(!diag.contains(".sock"));
+        assert!(!diag.contains("Local"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

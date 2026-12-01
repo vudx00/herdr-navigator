@@ -40,6 +40,14 @@ pub(crate) trait ProcessFiles {
     fn read(&self, path: &std::path::Path) -> Result<String, String>;
     fn canonical(&self, path: &std::path::Path) -> Option<PathBuf>;
 }
+impl<T: ProcessFiles + ?Sized> ProcessFiles for &T {
+    fn read(&self, path: &std::path::Path) -> Result<String, String> {
+        (**self).read(path)
+    }
+    fn canonical(&self, path: &std::path::Path) -> Option<PathBuf> {
+        (**self).canonical(path)
+    }
+}
 pub(crate) struct Files;
 impl ProcessFiles for Files {
     fn read(&self, path: &std::path::Path) -> Result<String, String> {
@@ -49,9 +57,27 @@ impl ProcessFiles for Files {
         std::fs::canonicalize(path).ok()
     }
 }
+
+#[cfg(test)]
+std::thread_local! {
+    static TEMPLATE_PARSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_template_parse_count() {
+    TEMPLATE_PARSE_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn template_parse_count() -> usize {
+    TEMPLATE_PARSE_COUNT.with(std::cell::Cell::get)
+}
+
 impl Template {
     pub(crate) fn load(file: &OwnedPath, files: &impl ProcessFiles) -> Result<Self, String> {
         let source = files.read(file.process_path()?)?;
+        #[cfg(test)]
+        TEMPLATE_PARSE_COUNT.with(|count| count.set(count.get() + 1));
         let project =
             toml::from_str(&source).map_err(|_| "invalid project template".to_string())?;
         Ok(Self {
@@ -59,6 +85,64 @@ impl Template {
             source,
             project,
         })
+    }
+}
+
+/// Per-call preparation cache. Lives only for a single `App::prepare_actions()` pass
+/// so stale template edits or filesystem changes are always observed on the next draw/revalidation.
+pub(crate) struct PrepareCache<F = Files> {
+    files: F,
+    directory_template_file: Option<Result<OwnedPath, String>>,
+    templates: HashMap<PathBuf, Result<Arc<Template>, String>>,
+    canonical: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl<F: ProcessFiles> PrepareCache<F> {
+    pub(crate) fn with_files(files: F) -> Self {
+        Self {
+            files,
+            directory_template_file: None,
+            templates: HashMap::new(),
+            canonical: HashMap::new(),
+        }
+    }
+
+    fn directory_template_file(&mut self, config: &Config) -> Result<OwnedPath, String> {
+        if let Some(cached) = &self.directory_template_file {
+            return cached.clone();
+        }
+        let resolved = (|| {
+            let name = config
+                .picker
+                .directory_template
+                .as_deref()
+                .ok_or("no directory_template configured")?;
+            Ok(OwnedPath::process(
+                crate::paths::herdr_plus_projects_dir()
+                    .join(crate::integrations::herdr_plus::template_filename(name)?),
+            ))
+        })();
+        self.directory_template_file = Some(resolved.clone());
+        resolved
+    }
+
+    fn load_template(&mut self, file: &OwnedPath) -> Result<Arc<Template>, String> {
+        let process_path = file.process_path()?.to_path_buf();
+        if let Some(cached) = self.templates.get(&process_path) {
+            return cached.clone();
+        }
+        let loaded = Template::load(file, &self.files).map(Arc::new);
+        self.templates.insert(process_path, loaded.clone());
+        loaded
+    }
+
+    pub(crate) fn canonical(&mut self, path: &std::path::Path) -> Option<PathBuf> {
+        if let Some(cached) = self.canonical.get(path) {
+            return cached.clone();
+        }
+        let resolved = self.files.canonical(path);
+        self.canonical.insert(path.to_path_buf(), resolved.clone());
+        resolved
     }
 }
 
@@ -89,6 +173,18 @@ impl Prepared {
         retained_file: Option<&OwnedPath>,
         files: &impl ProcessFiles,
     ) -> Self {
+        let mut cache = PrepareCache::with_files(files);
+        Self::load_cached(entry, slot, config, context, retained_file, &mut cache)
+    }
+
+    pub(crate) fn load_cached(
+        entry: &Entry,
+        slot: Slot,
+        config: &Config,
+        context: &NavigationContext,
+        retained_file: Option<&OwnedPath>,
+        cache: &mut PrepareCache<impl ProcessFiles>,
+    ) -> Self {
         let mut prepared = Self::default();
         if !matches!(
             entry.action,
@@ -101,15 +197,7 @@ impl Prepared {
             let file = if let Some(file) = retained_file {
                 Some(file.clone())
             } else if slot == Slot::Template {
-                let name = config
-                    .picker
-                    .directory_template
-                    .as_deref()
-                    .ok_or("no directory_template configured")?;
-                Some(OwnedPath::process(
-                    crate::paths::herdr_plus_projects_dir()
-                        .join(crate::integrations::herdr_plus::template_filename(name)?),
-                ))
+                Some(cache.directory_template_file(config)?)
             } else {
                 entry.template_file.clone()
             };
@@ -120,7 +208,7 @@ impl Prepared {
                         .process_route()
                         .absolute_path(file.process_path()?),
                 );
-                prepared.template = Some(Arc::new(Template::load(&file, files)?));
+                prepared.template = Some(cache.load_template(&file)?);
             }
             let path = if matches!(entry.action, EntryAction::OpenProject) {
                 let template = prepared
@@ -137,7 +225,7 @@ impl Prepared {
             let path = context.process_path(&path)?;
             let path = context.server().process_route().absolute_path(path);
             prepared.paths.push(path.display().to_string());
-            if let Some(canonical) = files.canonical(&path) {
+            if let Some(canonical) = cache.canonical(&path) {
                 let text = canonical.display().to_string();
                 if !prepared.paths.contains(&text) {
                     prepared.paths.push(text);
@@ -235,6 +323,14 @@ pub(crate) struct Observations<'a> {
     pub(crate) inventory: Option<&'a Inventory>,
     pub(crate) joined: &'a JoinedInventory,
     pub(crate) reuse: &'a HashMap<WorkspaceReuseKey, Vec<WorkspaceRef>>,
+    pub(crate) allow_unknown_cwd_override: bool,
+    pub(crate) side_mode: bool,
+}
+
+const UNKNOWN_CWD_VETO_SUFFIX: &str = "workspace(s) have unknown cwd; press Enter again to create new";
+
+pub(crate) fn is_unknown_cwd_veto_reason(reason: &str) -> bool {
+    reason.ends_with(UNKNOWN_CWD_VETO_SUFFIX)
 }
 
 pub(crate) fn resolve(
@@ -280,8 +376,9 @@ pub(crate) fn resolve(
             )
         ),
         EntryAction::OpenProject | EntryAction::FocusOrCreateDir => format!(
-            "{}:{}:{:?}",
+            "{}:{}:{}:{:?}",
             config.picker.reuse_existing,
+            config.picker.reuse_across_kinds,
             config.picker.create_missing,
             config.picker.directory_template
         ),
@@ -369,6 +466,31 @@ pub(crate) fn resolve(
                     })
                     .map(|row| row.label.clone());
             }
+            if target.identity().kind() == ObjectKind::Workspace && observations.side_mode {
+                let current_ws_id = current_workspace_id(context, observations.side_mode);
+                let current_pane_id = current_focused_pane_id(context);
+                if current_ws_id == Some(target.identity().id()) {
+                    let ws_panes: Vec<_> = observations
+                        .joined
+                        .panes
+                        .iter()
+                        .filter_map(|row| row.target().map(|t| (row, t)))
+                        .filter(|(_, t)| {
+                            t.workspace().map(LiveIdentity::id) == Some(target.identity().id())
+                        })
+                        .collect();
+                    let content_pane = ws_panes
+                        .iter()
+                        .copied()
+                        .find(|(_, t)| Some(t.identity().id()) != current_pane_id)
+                        .or_else(|| ws_panes.first().copied());
+                    if let Some((pane_row, pane_target)) = content_pane {
+                        action.description = format!("Focus pane {}", pane_row.title);
+                        action.payload = Payload::Focus(pane_target.clone());
+                        return Ok(());
+                    }
+                }
+            }
             action.payload = Payload::Focus(target.clone());
             return Ok(());
         }
@@ -390,7 +512,11 @@ pub(crate) fn resolve(
                     .cwd
                     .clone()
                     .ok_or("process path has not been prepared")?;
-                let existing = matching(entry, slot, prepared, &observations)?;
+                let existing = matching(entry, slot, prepared, config, &observations)
+                    .map_err(|err| match err {
+                        MatchError::InventoryUnavailable(msg) => msg,
+                        MatchError::UnknownCwd(n) => format!("{n} {UNKNOWN_CWD_VETO_SUFFIX}"),
+                    })?;
                 let template = prepared.template.clone();
                 if let Some(ws) =
                     existing.filter(|_| slot == Slot::Template || config.picker.reuse_existing)
@@ -412,6 +538,16 @@ pub(crate) fn resolve(
                             cwd,
                             template,
                         };
+                    } else if let Some(pane_match) =
+                        secondary_or_current_pane_target(ws, prepared, &observations)
+                    {
+                        action.description = format!(
+                            "Focus pane {} in {} [{}]",
+                            pane_match.label,
+                            ws.label,
+                            pane_match.pane.identity().id()
+                        );
+                        action.payload = Payload::Focus(pane_match.pane.clone());
                     } else {
                         action.description =
                             format!("Focus workspace {} [{}]", ws.label, ws.identity.id());
@@ -551,22 +687,106 @@ fn live_available(target: &LiveTarget, observations: &Observations<'_>) -> bool 
     }
 }
 
+enum MatchError {
+    InventoryUnavailable(String),
+    UnknownCwd(usize),
+}
+
+fn current_workspace_id(context: &NavigationContext, side_mode: bool) -> Option<&str> {
+    context
+        .current_client_selection()
+        .and_then(|sel| {
+            sel.workspace().map(LiveIdentity::id).or_else(|| {
+                (sel.identity().kind() == ObjectKind::Workspace).then(|| sel.identity().id())
+            })
+        })
+        .or_else(|| {
+            side_mode
+                .then(|| context.picker_workspace().map(LiveIdentity::id))
+                .flatten()
+        })
+}
+
+fn current_focused_pane_id(context: &NavigationContext) -> Option<&str> {
+    context
+        .current_client_selection()
+        .filter(|sel| sel.identity().kind() == ObjectKind::Pane)
+        .map(|sel| sel.identity().id())
+}
+
+fn secondary_or_current_pane_target<'a>(
+    ws: &WorkspaceRef,
+    prepared: &Prepared,
+    observations: &'a Observations<'_>,
+) -> Option<&'a crate::sources::PaneCwdTarget> {
+    let scope = observations.context.scope();
+    let current_pane_id = current_focused_pane_id(observations.context);
+    let matching_panes: Vec<_> = prepared
+        .paths
+        .iter()
+        .map(|path| WorkspaceReuseKey::new(scope.clone(), path.clone()))
+        .filter_map(|key| observations.joined.pane_cwds.get(&key))
+        .flatten()
+        .filter(|p| p.workspace_identity == ws.identity)
+        .collect();
+    let pane_match = matching_panes
+        .iter()
+        .copied()
+        .find(|p| Some(p.pane.identity().id()) != current_pane_id)
+        .or_else(|| matching_panes.first().copied())?;
+    let ws_primary_matches = observations
+        .joined
+        .workspaces
+        .iter()
+        .find(|row| row.target().is_some_and(|t| t.identity() == &ws.identity))
+        .and_then(|row| row.path.as_ref())
+        .and_then(|path| observations.context.reuse_key(path).ok())
+        .is_some_and(|ws_key| {
+            prepared
+                .paths
+                .iter()
+                .any(|p| WorkspaceReuseKey::new(scope.clone(), p.clone()) == ws_key)
+        });
+    let is_secondary_pane = !ws_primary_matches;
+    let is_current_workspace =
+        current_workspace_id(observations.context, observations.side_mode)
+            == Some(ws.identity.id());
+    (is_secondary_pane || is_current_workspace).then_some(pane_match)
+}
+
+pub(crate) fn matching_workspace<'a>(
+    entry: &Entry,
+    slot: Slot,
+    prepared: &Prepared,
+    config: &Config,
+    observations: &'a Observations<'_>,
+) -> Option<&'a WorkspaceRef> {
+    matching(entry, slot, prepared, config, observations)
+        .ok()
+        .flatten()
+}
+
 fn matching<'a>(
     entry: &Entry,
     slot: Slot,
     prepared: &Prepared,
+    config: &Config,
     observations: &'a Observations<'_>,
-) -> Result<Option<&'a WorkspaceRef>, String> {
+) -> Result<Option<&'a WorkspaceRef>, MatchError> {
     let scope = observations.context.scope();
     let Some(inventory) = observations.inventory else {
-        return Err("workspace inventory is unavailable".into());
+        return Err(MatchError::InventoryUnavailable(
+            "workspace inventory is unavailable".into(),
+        ));
     };
     if &inventory.workspaces.scope != scope
         || &inventory.panes.scope != scope
         || !matches!(inventory.workspaces.state, ReadState::Ready(_))
         || !matches!(inventory.panes.state, ReadState::Ready(_))
     {
-        return Err("workspace/path inventory is unavailable".into());
+        return Err(MatchError::InventoryUnavailable(
+            "workspace/path inventory is unavailable".into(),
+        ));
     }
     let candidates: Vec<_> = prepared
         .paths
@@ -591,23 +811,31 @@ fn matching<'a>(
         .or_else(|| {
             candidates.iter().copied().find(|ws| {
                 slot == Slot::Template
+                    || config.picker.reuse_across_kinds
                     || (preferred == WorkspaceKind::Dir && ws.kind == WorkspaceKind::Unknown)
             })
         });
-    if matched.is_none()
-        && (observations
+    if matched.is_none() {
+        let inventory_unhealthy = observations
+            .joined
+            .unavailable
+            .iter()
+            .any(|reason| !reason.starts_with("agent on "))
+            || observations.joined.workspaces.len() != inventory.workspaces.rows(scope).len();
+        if inventory_unhealthy {
+            return Err(MatchError::InventoryUnavailable(
+                "workspace/path inventory is unavailable".into(),
+            ));
+        }
+        let unknown_cwd_count = observations
             .joined
             .workspaces
             .iter()
-            .any(|ws| ws.path.is_none())
-            || observations
-                .joined
-                .unavailable
-                .iter()
-                .any(|reason| !reason.starts_with("agent on "))
-            || observations.joined.workspaces.len() != inventory.workspaces.rows(scope).len())
-    {
-        return Err("workspace cwd or inventory is unknown; cannot infer no match".into());
+            .filter(|ws| ws.path.is_none())
+            .count();
+        if unknown_cwd_count > 0 && !observations.allow_unknown_cwd_override {
+            return Err(MatchError::UnknownCwd(unknown_cwd_count));
+        }
     }
     Ok(matched)
 }
@@ -769,6 +997,8 @@ mod tests {
                     inventory: None,
                     joined: &joined,
                     reuse: &reuse,
+                    allow_unknown_cwd_override: false,
+                    side_mode: false,
                 },
             );
         }
@@ -835,6 +1065,8 @@ mod tests {
                         inventory: None,
                         joined: &joined,
                         reuse: &reuse,
+                        allow_unknown_cwd_override: false,
+                        side_mode: false,
                     },
                 );
                 assert_eq!(action.description(), expected);
@@ -890,6 +1122,7 @@ mod tests {
                     tab_count: 1,
                     pane_count: 0,
                     agent_status: AgentStatus::Idle,
+                    worktree: None,
                 }])),
             ),
             tabs: InventoryRead::new(
@@ -917,6 +1150,8 @@ mod tests {
                     inventory: Some(inventory),
                     joined: &joined,
                     reuse: &reuse,
+                    allow_unknown_cwd_override: false,
+                    side_mode: false,
                 },
             )
         };

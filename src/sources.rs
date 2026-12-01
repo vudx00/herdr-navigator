@@ -49,12 +49,27 @@ impl PaneOrdinals {
         }
     }
 }
+#[derive(Clone, Debug)]
+pub(crate) struct PaneCwdTarget {
+    #[cfg(test)]
+    pub(crate) workspace_id: String,
+    #[cfg(test)]
+    pub(crate) workspace_kind: WorkspaceKind,
+    pub(crate) workspace_identity: LiveIdentity,
+    pub(crate) pane: LiveTarget,
+    #[cfg(test)]
+    pub(crate) focused: bool,
+    pub(crate) label: String,
+}
+
 #[derive(Default)]
 pub(crate) struct JoinedInventory {
     pub(crate) workspaces: Vec<Entry>,
     pub(crate) tabs: Vec<Entry>,
     pub(crate) panes: Vec<Entry>,
     pub(crate) reuse: HashMap<WorkspaceReuseKey, Vec<WorkspaceRef>>,
+    pub(crate) all_pane_cwds: Vec<OwnedPath>,
+    pub(crate) pane_cwds: HashMap<WorkspaceReuseKey, Vec<PaneCwdTarget>>,
     // Invalid records remain diagnostics, never guessed focus targets.
     pub(crate) unavailable: Vec<String>,
 }
@@ -71,6 +86,26 @@ fn nonblank(value: Option<&str>) -> Option<&str> {
     value
         .map(str::trim)
         .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+}
+fn extract_worktree_label(value: Option<&serde_json::Value>) -> Option<String> {
+    let value = value?;
+    match value {
+        serde_json::Value::String(text) => nonblank(Some(text)).map(str::to_owned),
+        serde_json::Value::Object(map) => {
+            for key in ["branch", "name", "label"] {
+                if let Some(text) = map.get(key).and_then(|v| v.as_str()).and_then(|s| nonblank(Some(s))) {
+                    return Some(text.to_owned());
+                }
+            }
+            map.get("path")
+                .and_then(|v| v.as_str())
+                .and_then(|p| std::path::Path::new(p).file_name())
+                .and_then(|n| n.to_str())
+                .and_then(|s| nonblank(Some(s)))
+                .map(str::to_owned)
+        }
+        _ => None,
+    }
 }
 fn useful_title<'a>(
     value: Option<&'a str>,
@@ -198,6 +233,7 @@ pub(crate) fn join_inventory(
         _ => AgentFreshness::Unknown,
     };
     let mut cwd_by_ws = HashMap::new();
+    let mut cwds_by_ws: HashMap<&str, Vec<OwnedPath>> = HashMap::new();
     for pane in panes {
         let ws = ws_by_id.get(pane.workspace_id.as_str());
         let tab = tab_by_id.get(pane.tab_id.as_str());
@@ -236,6 +272,11 @@ pub(crate) fn join_inventory(
             cwd_by_ws
                 .entry(ws.workspace_id.as_str())
                 .or_insert_with(|| path.clone());
+            cwds_by_ws
+                .entry(ws.workspace_id.as_str())
+                .or_default()
+                .push(path.clone());
+            out.all_pane_cwds.push(path.clone());
         }
         let agent = agent_by_pane.get(pane.pane_id.as_str()).map(|agent| {
             let name = nonblank(agent.agent.as_deref());
@@ -267,6 +308,21 @@ pub(crate) fn join_inventory(
             .or_else(|| useful_title(pane.terminal_title.as_deref(), pane))
             .map(str::to_owned)
             .unwrap_or_else(|| format!("Pane {ordinal}"));
+        if let (Some(path), Some(ws_identity)) = (&path, target.workspace().cloned()) {
+            if let Ok(key) = context.reuse_key(path) {
+                out.pane_cwds.entry(key).or_default().push(PaneCwdTarget {
+                    #[cfg(test)]
+                    workspace_id: ws.workspace_id.clone(),
+                    #[cfg(test)]
+                    workspace_kind: workspace_kind(&ws.label),
+                    workspace_identity: ws_identity,
+                    pane: target.clone(),
+                    #[cfg(test)]
+                    focused: ws.focused,
+                    label: title.clone(),
+                });
+            }
+        }
         let mut search_terms = vec![
             pane.pane_id.clone(),
             tab.tab_id.clone(),
@@ -324,22 +380,35 @@ pub(crate) fn join_inventory(
             continue;
         };
         let path = cwd_by_ws.get(ws.workspace_id.as_str()).cloned();
-        if let Some(key) = path.as_ref().and_then(|path| context.reuse_key(path).ok()) {
-            out.reuse.entry(key).or_default().push(WorkspaceRef {
-                identity: identity.clone(),
-                label: ws.label.clone(),
-                kind: workspace_kind(&ws.label),
-                path: path.clone(),
-                tab_count: ws.tab_count,
-                pane_count: ws.pane_count,
-            });
+        let kind = workspace_kind(&ws.label);
+        if let Some(pane_paths) = cwds_by_ws.get(ws.workspace_id.as_str()) {
+            for pane_path in pane_paths {
+                let Ok(key) = context.reuse_key(pane_path) else {
+                    continue;
+                };
+                let refs = out.reuse.entry(key).or_default();
+                if !refs.iter().any(|existing| existing.identity == identity) {
+                    refs.push(WorkspaceRef {
+                        identity: identity.clone(),
+                        label: ws.label.clone(),
+                        kind: kind.clone(),
+                        path: Some(pane_path.clone()),
+                        tab_count: ws.tab_count,
+                        pane_count: ws.pane_count,
+                    });
+                }
+            }
         }
         let status = ws.agent_status.text();
         let mut search_terms = vec![ws.workspace_id.clone(), ws.label.clone(), status.into()];
         if ws.focused {
             search_terms.push("focused".into());
         }
-        out.workspaces.push(Entry::new(
+        let worktree = extract_worktree_label(ws.worktree.as_ref());
+        if let Some(wt) = &worktree {
+            search_terms.push(wt.clone());
+        }
+        let mut ws_entry = Entry::new(
             EntryIdentity::live(LiveTarget::new(identity, None, None).unwrap()),
             crate::model::EntryData {
                 source: Source::Workspace,
@@ -360,7 +429,9 @@ pub(crate) fn join_inventory(
                 search_terms,
                 provenance: [ProviderId::new("workspaces").unwrap()].into(),
             },
-        ));
+        );
+        ws_entry.worktree = worktree;
+        out.workspaces.push(ws_entry);
     }
     out
 }
@@ -396,6 +467,7 @@ pub(crate) fn workspaces_from_json(
             pane_count: w["pane_count"].as_u64().unwrap_or(0),
             agent_status: serde_json::from_value(w["agent_status"].clone())
                 .unwrap_or(AgentStatus::Unknown),
+            worktree: None,
         });
         if let Some(cwd) = cwd_by_ws.get(id) {
             let tab_id = format!("synthetic-tab-{id}");
@@ -479,19 +551,38 @@ pub(crate) fn status_icon_at(source: &Source, status: &str, tick: u32) -> &'stat
     }
 }
 
-pub(crate) fn collect_zoxide() -> Vec<Entry> {
-    let Ok(out) = Command::new("zoxide").args(["query", "-l"]).output() else {
-        return vec![];
+pub(crate) fn collect_zoxide_with_diagnostic() -> (Vec<Entry>, Option<&'static str>) {
+    let out = match Command::new("zoxide").args(["query", "-l"]).output() {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (vec![], Some("zoxide: unavailable"));
+        }
+        Err(_) => {
+            return (vec![], Some("zoxide: query failed"));
+        }
     };
     if !out.status.success() {
-        return vec![];
+        return (vec![], Some("zoxide: command failed"));
     }
-    String::from_utf8_lossy(&out.stdout)
+    let entries = parse_zoxide_lines(&String::from_utf8_lossy(&out.stdout), |path| {
+        fs::symlink_metadata(path).is_ok()
+    });
+    (entries, None)
+}
+
+fn parse_zoxide_lines<F>(stdout: &str, exists: F) -> Vec<Entry>
+where
+    F: Fn(&Path) -> bool,
+{
+    stdout
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|line| {
+        .filter_map(|line| {
             let path = PathBuf::from(line);
-            Entry::new(
+            if !exists(&path) {
+                return None;
+            }
+            Some(Entry::new(
                 EntryIdentity::provider("zoxide", line, "open-directory").unwrap(),
                 crate::model::EntryData {
                     source: Source::Zoxide,
@@ -507,14 +598,17 @@ pub(crate) fn collect_zoxide() -> Vec<Entry> {
                     search_terms: vec![],
                     provenance: [ProviderId::new("zoxide").unwrap()].into(),
                 },
-            )
+            ))
         })
         .collect()
 }
 
-const PROJECT_MARKERS: [&str; 3] = [".git", "package.json", "Cargo.toml"];
-
+#[cfg(test)]
 pub(crate) fn collect_roots(config: &Config) -> Vec<Entry> {
+    collect_roots_with_markers(config, &config.sources.project_markers)
+}
+
+pub(crate) fn collect_roots_with_markers(config: &Config, markers: &[String]) -> Vec<Entry> {
     let mut out = Vec::new();
     let mut visited = HashMap::new();
     for root in &config.roots {
@@ -523,6 +617,7 @@ pub(crate) fn collect_roots(config: &Config) -> Vec<Entry> {
             root.max_depth,
             &root.exclude,
             root.follow_symlinks,
+            markers,
             &mut visited,
             &mut out,
         );
@@ -537,6 +632,7 @@ fn walk_dirs(
     depth: usize,
     excludes: &[String],
     follow_symlinks: bool,
+    markers: &[String],
     visited: &mut HashMap<PathBuf, usize>,
     out: &mut Vec<Entry>,
 ) {
@@ -567,7 +663,7 @@ fn walk_dirs(
         let Some(name) = name.to_str() else {
             continue;
         };
-        is_project |= PROJECT_MARKERS.contains(&name);
+        is_project |= markers.iter().any(|marker| marker == name);
         if name.starts_with('.') || excludes.iter().any(|excluded| excluded == name) {
             continue;
         }
@@ -600,7 +696,15 @@ fn walk_dirs(
         ));
     }
     for child in children {
-        walk_dirs(&child, depth - 1, excludes, follow_symlinks, visited, out);
+        walk_dirs(
+            &child,
+            depth - 1,
+            excludes,
+            follow_symlinks,
+            markers,
+            visited,
+            out,
+        );
     }
 }
 
@@ -1099,5 +1203,109 @@ mod tests {
         assert_eq!(status_icon_at(&Source::Agent, "done", 0), "●");
         assert_eq!(status_icon_at(&Source::Agent, "idle", 0), "✓");
         assert_eq!(status_icon_at(&Source::Agent, "unknown", 0), "○");
+    }
+
+    #[test]
+    fn indexes_all_pane_cwds() {
+        use crate::navigation::inventory::{
+            AgentStatus, InventoryRead, PaneRecord, TabRecord, WorkspaceRecord,
+        };
+
+        let context = NavigationContext::new();
+        let scope = context.scope();
+        let inventory = Inventory {
+            workspaces: InventoryRead::new(
+                scope,
+                Some(Ok(vec![WorkspaceRecord {
+                    workspace_id: "w1".into(),
+                    label: "dir:multi".into(),
+                    focused: true,
+                    tab_count: 1,
+                    pane_count: 2,
+                    agent_status: AgentStatus::Unknown,
+                    worktree: None,
+                }])),
+            ),
+            tabs: InventoryRead::new(
+                scope,
+                Some(Ok(vec![TabRecord {
+                    tab_id: "t1".into(),
+                    workspace_id: "w1".into(),
+                    label: "1".into(),
+                }])),
+            ),
+            panes: InventoryRead::new(
+                scope,
+                Some(Ok(vec![
+                    PaneRecord {
+                        pane_id: "p1".into(),
+                        workspace_id: "w1".into(),
+                        tab_id: "t1".into(),
+                        terminal_id: "term1".into(),
+                        revision: 0,
+                        label: Some("first".into()),
+                        title: None,
+                        terminal_title: None,
+                        terminal_title_stripped: None,
+                        cwd: Some("/a".into()),
+                        foreground_cwd: None,
+                    },
+                    PaneRecord {
+                        pane_id: "p2".into(),
+                        workspace_id: "w1".into(),
+                        tab_id: "t1".into(),
+                        terminal_id: "term2".into(),
+                        revision: 0,
+                        label: Some("second".into()),
+                        title: None,
+                        terminal_title: None,
+                        terminal_title_stripped: None,
+                        cwd: Some("/b".into()),
+                        foreground_cwd: None,
+                    },
+                ])),
+            ),
+            agents: InventoryRead::new(scope, None),
+        };
+
+        let joined = join_inventory(&inventory, &context, &mut PaneOrdinals::default(), &[]);
+        assert_eq!(joined.workspaces.len(), 1);
+        assert_eq!(joined.workspaces[0].path_text(), "/a");
+        assert_eq!(joined.all_pane_cwds.len(), 2);
+
+        let key_a = context
+            .reuse_key(&OwnedPath::reported(scope, "/a").unwrap())
+            .unwrap();
+        let key_b = context
+            .reuse_key(&OwnedPath::reported(scope, "/b").unwrap())
+            .unwrap();
+
+        let targets_a = joined.pane_cwds.get(&key_a).expect("key /a in pane_cwds");
+        assert_eq!(targets_a.len(), 1);
+        assert_eq!(targets_a[0].workspace_id, "w1");
+        assert_eq!(targets_a[0].workspace_kind, WorkspaceKind::Dir);
+        assert_eq!(targets_a[0].workspace_identity.id(), "w1");
+        assert_eq!(targets_a[0].pane.identity().id(), "p1");
+        assert!(targets_a[0].focused);
+        assert_eq!(targets_a[0].label, "first");
+
+        let targets_b = joined.pane_cwds.get(&key_b).expect("key /b in pane_cwds");
+        assert_eq!(targets_b.len(), 1);
+        assert_eq!(targets_b[0].workspace_id, "w1");
+        assert_eq!(targets_b[0].workspace_kind, WorkspaceKind::Dir);
+        assert_eq!(targets_b[0].workspace_identity.id(), "w1");
+        assert_eq!(targets_b[0].pane.identity().id(), "p2");
+        assert!(targets_b[0].focused);
+        assert_eq!(targets_b[0].label, "second");
+
+        let reuse_a = joined.reuse.get(&key_a).expect("key /a in reuse");
+        assert_eq!(reuse_a.len(), 1);
+        assert_eq!(reuse_a[0].identity.id(), "w1");
+        assert_eq!(reuse_a[0].kind, WorkspaceKind::Dir);
+
+        let reuse_b = joined.reuse.get(&key_b).expect("key /b in reuse");
+        assert_eq!(reuse_b.len(), 1);
+        assert_eq!(reuse_b[0].identity.id(), "w1");
+        assert_eq!(reuse_b[0].kind, WorkspaceKind::Dir);
     }
 }

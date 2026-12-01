@@ -1,7 +1,7 @@
 id = "herdr-navigator"
 name = "Herdr Navigator"
 version = "0.4.2"
-min_herdr_version = "0.7.4"
+min_herdr_version = "0.7.4" # Popups require >= 0.7.4; exact focus mutations require Herdr protocol 22 (older protocols fall back to read-only).
 description = "Jump to any Herdr workspace, agent, project, session, remote, directory, or action from one fuzzy navigator."
 platforms = ["linux", "macos"]
 

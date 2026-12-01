@@ -4,15 +4,22 @@ use std::{
     sync::OnceLock,
 };
 
+pub(crate) fn config_home() -> PathBuf {
+    match env::var_os("XDG_CONFIG_HOME") {
+        Some(val) if !val.is_empty() && Path::new(&val).is_absolute() => PathBuf::from(val),
+        _ => home().join(".config"),
+    }
+}
+
 pub(crate) fn plugin_config_dir() -> PathBuf {
     env::var("HERDR_PLUGIN_CONFIG_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| home().join(".config/herdr/plugins/config/herdr-navigator"))
+        .unwrap_or_else(|_| config_home().join("herdr/plugins/config/herdr-navigator"))
 }
 
 pub(crate) fn migrate_legacy_plugin_config() {
     let current = plugin_config_dir();
-    let legacy = home().join(".config/herdr/plugins/config/herdr-picker-plus");
+    let legacy = config_home().join("herdr/plugins/config/herdr-picker-plus");
     if current != legacy {
         let _ = copy_missing_files(&legacy, &current);
     }
@@ -33,10 +40,10 @@ fn copy_missing_files(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 pub(crate) fn herdr_plus_projects_dir() -> PathBuf {
-    home().join(".config/herdr/plugins/config/cloudmanic.herdr-plus/projects")
+    config_home().join("herdr/plugins/config/cloudmanic.herdr-plus/projects")
 }
 pub(crate) fn herdr_plus_quick_actions_dir() -> PathBuf {
-    home().join(".config/herdr/plugins/config/cloudmanic.herdr-plus/quick-actions")
+    config_home().join("herdr/plugins/config/cloudmanic.herdr-plus/quick-actions")
 }
 /// Cached: `HOME` is fixed for the process, and the row renderer asks for it
 /// once per visible path per frame.
@@ -71,7 +78,108 @@ pub(crate) fn canonical_str(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::{
+        ffi::OsString,
+        sync::{Mutex, MutexGuard},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        xdg_config_home: Option<OsString>,
+        plugin_config_dir: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn acquire() -> Self {
+            let lock = ENV_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Self {
+                _lock: lock,
+                xdg_config_home: env::var_os("XDG_CONFIG_HOME"),
+                plugin_config_dir: env::var_os("HERDR_PLUGIN_CONFIG_DIR"),
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.xdg_config_home {
+                Some(val) => env::set_var("XDG_CONFIG_HOME", val),
+                None => env::remove_var("XDG_CONFIG_HOME"),
+            }
+            match &self.plugin_config_dir {
+                Some(val) => env::set_var("HERDR_PLUGIN_CONFIG_DIR", val),
+                None => env::remove_var("HERDR_PLUGIN_CONFIG_DIR"),
+            }
+        }
+    }
+
+    #[test]
+    fn xdg_config_home_respected() {
+        let _guard = EnvGuard::acquire();
+        let xdg = env::temp_dir().join("herdr-navigator-xdg-config-home");
+        assert!(xdg.is_absolute());
+
+        env::remove_var("HERDR_PLUGIN_CONFIG_DIR");
+        env::set_var("XDG_CONFIG_HOME", &xdg);
+
+        assert_eq!(config_home(), xdg);
+        assert_eq!(
+            plugin_config_dir(),
+            xdg.join("herdr/plugins/config/herdr-navigator")
+        );
+        assert_eq!(
+            herdr_plus_projects_dir(),
+            xdg.join("herdr/plugins/config/cloudmanic.herdr-plus/projects")
+        );
+        assert_eq!(
+            herdr_plus_quick_actions_dir(),
+            xdg.join("herdr/plugins/config/cloudmanic.herdr-plus/quick-actions")
+        );
+
+        let override_dir = env::temp_dir().join("herdr-navigator-plugin-override");
+        env::set_var("HERDR_PLUGIN_CONFIG_DIR", &override_dir);
+        assert_eq!(plugin_config_dir(), override_dir);
+        assert_eq!(
+            herdr_plus_projects_dir(),
+            xdg.join("herdr/plugins/config/cloudmanic.herdr-plus/projects")
+        );
+        assert_eq!(
+            herdr_plus_quick_actions_dir(),
+            xdg.join("herdr/plugins/config/cloudmanic.herdr-plus/quick-actions")
+        );
+    }
+
+    #[test]
+    fn relative_xdg_ignored() {
+        let _guard = EnvGuard::acquire();
+        env::remove_var("HERDR_PLUGIN_CONFIG_DIR");
+
+        let default_config = home().join(".config");
+        for relative in ["relative/xdg/config", ".config", ""] {
+            env::set_var("XDG_CONFIG_HOME", relative);
+            assert_eq!(config_home(), default_config);
+            assert_eq!(
+                plugin_config_dir(),
+                default_config.join("herdr/plugins/config/herdr-navigator")
+            );
+            assert_eq!(
+                herdr_plus_projects_dir(),
+                default_config.join("herdr/plugins/config/cloudmanic.herdr-plus/projects")
+            );
+            assert_eq!(
+                herdr_plus_quick_actions_dir(),
+                default_config.join("herdr/plugins/config/cloudmanic.herdr-plus/quick-actions")
+            );
+        }
+
+        env::remove_var("XDG_CONFIG_HOME");
+        assert_eq!(config_home(), default_config);
+    }
 
     #[test]
     fn legacy_config_files_copy_without_overwriting_new_values() {

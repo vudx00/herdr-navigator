@@ -643,6 +643,7 @@ impl FixtureClient {
                     tab_count: ws.tabs.len() as u64,
                     pane_count,
                     agent_status: AgentStatus::Unknown,
+                    worktree: None,
                 });
             }
             let mut agents = Vec::new();
@@ -722,6 +723,8 @@ impl FixtureClient {
                         inventory: Some(&inventory),
                         joined: &joined,
                         reuse: &joined.reuse,
+                        allow_unknown_cwd_override: false,
+                        side_mode: false,
                     },
                 );
                 input.destinations.push(Destination {
