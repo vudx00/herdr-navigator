@@ -1,13 +1,11 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs,
     path::PathBuf,
     thread,
     time::{Duration, Instant},
 };
-
 #[cfg(test)]
-use std::{env, path::Path};
+use std::{env, fs, path::Path};
 
 use crate::{
     actions::{self, Prepared, ResolvedAction, Slot},
@@ -16,17 +14,17 @@ use crate::{
     herdr::{Failure, MutationOutcome, TransportError},
     history::Store,
     integrations::{command, herdr_plus, sessions},
-    matcher::{Query, SearchMatcher},
+    matcher::{match_quality, Query, SearchMatcher},
     model::{
-        Entry, EntryAction, EntryIdentity, LiveIdentity, ObjectKind, ProviderId, ServerScope,
-        Source, WorkspaceKind, WorkspaceRef, WorkspaceReuseKey,
+        AgentState, Entry, EntryAction, EntryIdentity, LiveIdentity, ObjectKind, ProviderId,
+        ServerScope, Source, WorkspaceKind, WorkspaceRef, WorkspaceReuseKey,
     },
     navigation::{
         inventory::{Inventory, InventoryRead},
         server::OrdinaryServer,
         NavigationContext,
     },
-    paths::{config_home, herdr_plus_quick_actions_dir, home, OwnedPath},
+    paths::{herdr_plus_quick_actions_dir, home, OwnedPath},
     sources::{
         collect_roots_with_markers, collect_zoxide_with_diagnostic, join_inventory,
         JoinedInventory, PaneOrdinals,
@@ -48,24 +46,21 @@ impl AgentSort {
         match configured.trim().to_ascii_lowercase().as_str() {
             "priority" => Self::Priority,
             "spaces" => Self::Spaces,
-            _ => Self::from_herdr_config(),
+            _ => Self::from_herdr_config(crate::paths::herdr_config().as_ref()),
         }
     }
 
-    fn from_herdr_config() -> Self {
-        let path = config_home().join("herdr/config.toml");
-        let configured = fs::read_to_string(path)
-            .ok()
-            .and_then(|source| source.parse::<toml::Value>().ok())
-            .and_then(|value| {
-                value
-                    .get("ui")
-                    .and_then(toml::Value::as_table)
-                    .and_then(|ui| ui.get("agent_panel_sort"))
-                    .or_else(|| value.get("agent_panel_sort"))
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_ascii_lowercase)
-            });
+    /// `ui.agent_panel_sort`, falling back to a top-level `agent_panel_sort`.
+    fn from_herdr_config(herdr: Option<&toml::Value>) -> Self {
+        let configured = herdr.and_then(|value| {
+            value
+                .get("ui")
+                .and_then(toml::Value::as_table)
+                .and_then(|ui| ui.get("agent_panel_sort"))
+                .or_else(|| value.get("agent_panel_sort"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_ascii_lowercase)
+        });
         match configured.as_deref() {
             Some("priority") => Self::Priority,
             _ => Self::Spaces,
@@ -127,6 +122,7 @@ pub(crate) fn collect_refresh_snapshot(
     let sources = &config.sources;
     let request_scope = &inputs.scope;
 
+    let mut panicked = Vec::new();
     let (
         inventory,
         projects_res,
@@ -174,12 +170,12 @@ pub(crate) fn collect_refresh_snapshot(
         });
         (
             inventory,
-            joined(projects),
-            joined(zoxide),
-            joined(roots),
-            joined(remotes),
-            joined(session_entries),
-            integrations.join().unwrap_or_default(),
+            joined(projects, "projects", &mut panicked),
+            joined(zoxide, "zoxide", &mut panicked),
+            joined(roots, "roots", &mut panicked),
+            joined(remotes, "remotes", &mut panicked),
+            joined(session_entries, "sessions", &mut panicked),
+            joined(Some(integrations), "integrations", &mut panicked),
         )
     });
 
@@ -196,6 +192,13 @@ pub(crate) fn collect_refresh_snapshot(
     }
     for diag in integrations_res.1 {
         push_sanitized_diagnostic(&mut diagnostics, &mut seen_diags, diag);
+    }
+    for name in panicked {
+        push_sanitized_diagnostic(
+            &mut diagnostics,
+            &mut seen_diags,
+            format!("{name}: collector failed"),
+        );
     }
 
     let (roots, from_root_cache) = match &inputs.cached_roots {
@@ -238,9 +241,19 @@ pub(crate) fn frecency_key(entry: &Entry) -> Option<String> {
     }
 }
 
-/// Disabled or panicking collectors degrade to no entries.
-fn joined<T: Default>(handle: Option<thread::ScopedJoinHandle<'_, T>>) -> T {
-    handle.map_or_else(T::default, |handle| handle.join().unwrap_or_default())
+/// Disabled or panicking collectors degrade to no entries; a panic records
+/// `name` in `panicked` so the caller can report it.
+fn joined<T: Default>(
+    handle: Option<thread::ScopedJoinHandle<'_, T>>,
+    name: &'static str,
+    panicked: &mut Vec<&'static str>,
+) -> T {
+    handle.map_or_else(T::default, |handle| {
+        handle.join().unwrap_or_else(|_| {
+            panicked.push(name);
+            T::default()
+        })
+    })
 }
 
 /// Sort inputs resolved once per row: deriving them inside the comparator
@@ -273,15 +286,7 @@ fn best_search_match(
         let Some(score) = matcher.score(field) else {
             continue;
         };
-        let quality = if field == query {
-            3
-        } else if field.starts_with(query) {
-            2
-        } else if field.contains(query) {
-            1
-        } else {
-            0
-        };
+        let quality = match_quality(field, query);
         let candidate = SearchMatch {
             score,
             quality,
@@ -734,14 +739,7 @@ impl App {
     }
 
     pub(crate) fn cycle_filter(&mut self) {
-        self.source_filter = match &self.source_filter {
-            None => Some(Source::Workspace),
-            Some(cur) => {
-                let all = Source::all();
-                let pos = all.iter().position(|s| s == cur).unwrap_or(0);
-                all.get(pos + 1).copied()
-            }
-        };
+        self.source_filter = crate::picker::input::next_source_filter(self.source_filter);
         self.selected = 0;
         self.pending_unknown_cwd_override = None;
         self.apply_filter();
@@ -772,6 +770,10 @@ impl App {
         }
     }
 
+    // History key errors are deliberately not surfaced: a broken history
+    // document is already reported once at startup, and the per-entry errors
+    // mean the entry has no durable pin identity, so "not pinned" is correct.
+    // Marking such an entry reports the error through `toggle_selected_pin`.
     fn project_pins(&mut self) {
         self.pinned_entries.retain(|key| matches!(key, EntryIdentity::Live(target) if target.identity().scope() == self.navigation.scope()));
         for entry in &self.entries {
@@ -817,11 +819,9 @@ impl App {
         {
             self.history.set_pin(provider, !self.is_pinned(entry))?;
         }
-        let mut pinned = self.pinned_entries.clone();
-        if !pinned.remove(&key) {
-            pinned.insert(key.clone());
+        if !self.pinned_entries.remove(&key) {
+            self.pinned_entries.insert(key.clone());
         }
-        self.pinned_entries = pinned;
         self.apply_filter();
         // Marking re-sorts the list; keep the cursor on the row the user marked.
         self.restore_selection(Some(&key));
@@ -1678,14 +1678,19 @@ impl App {
             .action
             .clone();
         let description = self
-            .joined_inventory
-            .workspaces
-            .iter()
-            .find(|row| row.target().is_some_and(|target| target.identity() == &id))
-            .map(|row| format!("{} [{}]", row.title, id.id()))
-            .unwrap_or_else(|| format!("{} [{}]", entry.title, id.id()));
+            .inventory_close_description(&id)
+            .unwrap_or_else(|| close_description(&entry.title, &id));
         self.close_token = Some((entry.key().clone(), id, description, action));
         Ok(())
+    }
+
+    /// Describes workspace `id` as currently observed in the joined inventory.
+    fn inventory_close_description(&self, id: &LiveIdentity) -> Option<String> {
+        self.joined_inventory
+            .workspaces
+            .iter()
+            .find(|row| row.target().is_some_and(|target| target.identity() == id))
+            .map(|row| close_description(&row.title, id))
     }
 
     pub(crate) fn close_description(&self) -> Option<&str> {
@@ -1703,12 +1708,7 @@ impl App {
         }
         self.revalidate_action(&retained)?;
         let entry = self.selected_entry().ok_or("nothing selected")?;
-        let current_description = self
-            .joined_inventory
-            .workspaces
-            .iter()
-            .find(|row| row.target().is_some_and(|target| target.identity() == &id))
-            .map(|row| format!("{} [{}]", row.title, id.id()));
+        let current_description = self.inventory_close_description(&id);
         if current_description.as_ref() != Some(&description) {
             return Err("close target changed; confirm again".into());
         }
@@ -1716,6 +1716,8 @@ impl App {
             return Err("close target changed; confirm again".into());
         }
         let title = entry.title.clone();
+        // Not redundant with the check above: revalidation may observe a
+        // transport failure that invalidates the scope and clears picker ownership.
         if let Some(error) = close_current_workspace_error(&id, self.navigation.picker_workspace())
         {
             return Err(error);
@@ -1843,39 +1845,28 @@ fn is_named_tab(entry: &Entry) -> bool {
 }
 
 fn agent_status_bonus(entry: &Entry) -> i64 {
-    let status = status_text(entry);
-    if ["block", "fail", "error"]
-        .iter()
-        .any(|needle| status.contains(needle))
-    {
-        4
-    } else if ["need", "attention", "review", "request", "question", "wait"]
-        .iter()
-        .any(|needle| status.contains(needle))
-    {
-        3
-    } else if status.contains("done") || status.contains("complete") {
-        2
-    } else if status.contains("work") || status.contains("run") {
-        1
-    } else {
-        0
+    let Some(agent) = &entry.agent else {
+        return 0;
+    };
+    match AgentState::classify(&agent.status) {
+        AgentState::Blocked => 4,
+        AgentState::Attention => 3,
+        AgentState::Done => 2,
+        AgentState::Working => 1,
+        AgentState::Idle | AgentState::Unknown => 0,
     }
 }
 
-fn status_text(entry: &Entry) -> String {
-    entry
-        .agent
-        .as_ref()
-        .map(|agent| agent.status.to_lowercase())
-        .unwrap_or_default()
-}
-
-pub(crate) fn jump_back(config: &Config) -> Result<String, String> {
+/// Jump back is not available yet; returns why, for the caller to report as a failure.
+pub(crate) fn jump_back(config: &Config) -> &'static str {
     if !config.jump_back.enabled {
-        return Err("jump back is disabled in config".into());
+        return "jump back is disabled in config";
     }
-    Err("jump back requires qualified persistent history; legacy state was left untouched".into())
+    "jump back requires qualified persistent history; legacy state was left untouched"
+}
+
+fn close_description(title: &str, id: &LiveIdentity) -> String {
+    format!("{title} [{}]", id.id())
 }
 
 fn close_current_workspace_error(
@@ -2906,6 +2897,35 @@ exit {exit_code}
     }
 
     #[test]
+    fn agent_sort_falls_back_to_herdr_agent_panel_sort() {
+        let sort = |source: &str| {
+            AgentSort::from_herdr_config(Some(&source.parse::<toml::Value>().unwrap()))
+        };
+        assert_eq!(AgentSort::from_herdr_config(None), AgentSort::Spaces);
+        assert_eq!(sort(""), AgentSort::Spaces);
+        assert_eq!(
+            sort("[ui]\nagent_panel_sort = \"Priority\""),
+            AgentSort::Priority
+        );
+        assert_eq!(
+            sort("[ui]\nagent_panel_sort = \"spaces\""),
+            AgentSort::Spaces
+        );
+        assert_eq!(sort("agent_panel_sort = \"priority\""), AgentSort::Priority);
+        // `ui.agent_panel_sort` wins over the top-level key.
+        assert_eq!(
+            sort("agent_panel_sort = \"priority\"\n[ui]\nagent_panel_sort = \"spaces\""),
+            AgentSort::Spaces
+        );
+        // A `[ui]` table without the key still consults the top level.
+        assert_eq!(
+            sort("agent_panel_sort = \"priority\"\n[ui]\nother = 1"),
+            AgentSort::Priority
+        );
+        assert_eq!(sort("[ui]\nagent_panel_sort = 3"), AgentSort::Spaces);
+    }
+
+    #[test]
     fn agent_aliases_are_searchable_plain_text() {
         assert!(agent_entry()
             .search_fields()
@@ -3038,6 +3058,27 @@ exit {exit_code}
             app.selected_entry().unwrap().workspace_id.as_deref(),
             Some("w1")
         );
+    }
+
+    #[test]
+    fn cycle_filter_walks_every_source_then_clears_and_resets_selection() {
+        let mut app = test_app(Config::default(), Theme::load(false));
+        app.entries = vec![
+            entry(Source::Workspace, "/alpha", "alpha"),
+            entry(Source::Workspace, "/beta", "beta"),
+        ];
+        app.apply_filter();
+        let mut seen = Vec::new();
+        for _ in 0..=Source::all().len() {
+            app.selected = 1;
+            app.cycle_filter();
+            assert_eq!(app.selected, 0);
+            seen.push(app.source_filter);
+        }
+        let mut expected: Vec<_> = Source::all().into_iter().map(Some).collect();
+        expected.push(None);
+        assert_eq!(seen, expected);
+        assert_eq!(app.filtered.len(), 2);
     }
 
     #[test]
@@ -3688,7 +3729,7 @@ exit {exit_code}
         let jump = jump_back(&app.config);
         result.unwrap();
         assert_eq!(app.pinned_entries.len(), 1);
-        assert!(jump.unwrap_err().contains("qualified persistent history"));
+        assert!(jump.contains("qualified persistent history"));
         assert_eq!(fs::read(dir.join("pinned-entries.json")).unwrap(), pins);
         assert_eq!(
             fs::read_to_string(dir.join("jump-back-workspace")).unwrap(),
@@ -5975,13 +6016,15 @@ esac
     }
 
     fn preference_dir() -> std::path::PathBuf {
+        static NEXT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         test_temp_dir().join(format!(
-            "navigator-app-history-{}-{}",
+            "navigator-app-history-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ))
     }
 

@@ -1,5 +1,3 @@
-use std::{fs, path::PathBuf};
-
 use ratatui::style::Color;
 
 #[derive(Clone)]
@@ -405,14 +403,9 @@ impl Theme {
         if !inherit {
             return Self::one_light();
         }
-        let path = herdr_config_path();
-        let Ok(s) = fs::read_to_string(path) else {
-            return Self::one_light();
-        };
-        let Ok(v) = s.parse::<toml::Value>() else {
-            return Self::one_light();
-        };
-        Self::from_herdr_config(&v)
+        crate::paths::herdr_config()
+            .map(|v| Self::from_herdr_config(&v))
+            .unwrap_or_else(Self::one_light)
     }
 
     fn from_herdr_config(v: &toml::Value) -> Self {
@@ -490,10 +483,6 @@ impl Theme {
             _ => {}
         }
     }
-}
-
-fn herdr_config_path() -> PathBuf {
-    crate::paths::config_home().join("herdr/config.toml")
 }
 
 fn normalize_theme_name(name: &str) -> String {

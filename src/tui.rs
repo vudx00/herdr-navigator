@@ -24,7 +24,7 @@ use ratatui::{
 use crate::{
     app::App,
     keymap::{effective_bindings, Availability as KeyAvailability, Command},
-    model::{Entry, EntryAction, Source},
+    model::{AgentState, Entry, EntryAction, Source},
     picker::input::{
         self, ActionAvailability, ActivationIntent, Context as InputContext, Descriptor,
         Effect as InputEffect, Rows, SelectedAction, State as InputState, VimState, VisibleRegions,
@@ -1098,13 +1098,14 @@ fn handle_key(app: &mut App, session: &mut TuiInputSession, key: KeyEvent) -> Ac
         return Action::OpenTypedDir;
     }
 
+    let config = &config;
     let effects = input::reduce(
         &mut session.state,
         &mut app.query,
         session.merged.as_mut().map(|(_, state)| state),
         key,
         InputContext {
-            config: &config,
+            config,
             visible,
             rows: &rows,
             actions,
@@ -1768,33 +1769,25 @@ fn draw_keybindings_help(
 /// Whether any row needs the spinner animated. Entries only change on refresh,
 /// so this is resolved there rather than on every 125 ms tick.
 pub(crate) fn has_working_entry(entries: &[Entry]) -> bool {
-    entries.iter().filter_map(entry_status).any(|status| {
-        let status = status.to_lowercase();
-        status.contains("work") || status.contains("run")
-    })
+    entries
+        .iter()
+        .filter_map(entry_status)
+        .any(|status| AgentState::classify(status) == AgentState::Working)
 }
 
 fn agent_status_color(theme: &Theme, status: &str) -> Color {
-    let status = status.to_lowercase();
-    if status.contains("block")
-        || status.contains("error")
-        || status.contains("fail")
-        || status.contains("attention")
-        || status.contains("request")
-        || status.contains("wait")
-    {
-        theme.red
-    } else if status.contains("work") || status.contains("run") {
-        theme.yellow
-    } else if status.contains("done") || status.contains("complete") {
-        theme.teal
-    } else if status.contains("idle") {
-        theme.green
-    } else {
-        theme.overlay0
+    match AgentState::classify(status) {
+        AgentState::Blocked | AgentState::Attention => theme.red,
+        AgentState::Working => theme.yellow,
+        AgentState::Done => theme.teal,
+        AgentState::Idle => theme.green,
+        AgentState::Unknown => theme.overlay0,
     }
 }
 
+/// Workspace titles are live Herdr labels. Navigator no longer writes `dir: `
+/// labels, but workspaces created by older versions keep them (and
+/// `workspace_kind` still recognises them), so the prefix is still stripped.
 fn display_title(entry: &Entry) -> &str {
     if entry.destination_kind() == crate::model::DestinationKind::Workspace {
         entry
@@ -1938,6 +1931,26 @@ fn entry_branch(app: &App, entry: &Entry, group_end: bool) -> (&'static str, Col
     }
 }
 
+/// Status glyph and color shared by the detailed and compact row layouts.
+struct RowStatus<'a> {
+    text: Option<&'a str>,
+    icon: String,
+    color: Color,
+}
+
+fn row_status<'a>(app: &App, e: &'a Entry, fallback: Color) -> RowStatus<'a> {
+    let text = entry_status(e);
+    RowStatus {
+        text,
+        icon: text
+            .map(|status| format!("{} ", status_icon_at(&e.source, status, app.spinner_tick)))
+            .unwrap_or_default(),
+        color: text
+            .map(|status| agent_status_color(&app.theme, status))
+            .unwrap_or(fallback),
+    }
+}
+
 #[cfg(test)]
 fn draw_list(f: &mut Frame, app: &App, area: Rect) {
     let mut ui = UiState::default();
@@ -1969,176 +1982,18 @@ fn draw_list_with_ui(f: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
             selected_row = Some(items.len());
         }
         let (branch, branch_color) = entry_branch(app, e, group_end);
-        let score = show_scores
-            .then(|| app.filtered_scores.get(row).map(|s| format!("score {s}")))
-            .flatten();
-        let open_badge = (matches!(e.source, Source::Zoxide | Source::Root | Source::Project)
-            && e.open_in.is_some())
-        .then_some(" [open]");
-        let worktree_badge = (e.source == Source::Workspace)
-            .then(|| e.worktree.as_deref().map(|wt| format!(" [{wt}]")))
-            .flatten();
-
-        if app.config.picker.detailed_rows {
-            let status = entry_status(e);
-            let icon = status
-                .map(|status| format!("{} ", status_icon_at(&e.source, status, app.spinner_tick)))
-                .unwrap_or_default();
-            let status_label = status.filter(|status| *status != "unknown");
-            let raw_path = e.path_text().to_string();
-            let raw_metadata = entry_metadata(e);
-            let meta_width = metadata_width(area.width);
-            let show_metadata = e.pane.is_none()
-                && !matches!(e.source, Source::Zoxide | Source::Root)
-                && meta_width > 0
-                && !raw_metadata.is_empty()
-                && raw_metadata != raw_path;
-            let separator_width = usize::from(show_metadata && status_label.is_some()) * 3;
-            let status_label_width = status_label.map(display_width).unwrap_or(0);
-            let metadata_budget = meta_width
-                .saturating_sub(status_label_width)
-                .saturating_sub(separator_width);
-            let metadata = if show_metadata {
-                truncate_end(&raw_metadata, metadata_budget)
-            } else {
-                String::new()
-            };
-            let actual_sep = usize::from(!metadata.is_empty() && status_label.is_some()) * 3;
-            let right_width = display_width(&metadata) + actual_sep + status_label_width;
-            let badge_width = open_badge.map(display_width).unwrap_or(0)
-                + worktree_badge.as_deref().map(display_width).unwrap_or(0);
-            let fixed_width = display_width(branch) + display_width(&icon) + badge_width;
-            let right_column_width = if right_width > 0 {
-                meta_width.max(right_width)
-            } else {
-                0
-            };
-            let title_budget = row_width
-                .saturating_sub(fixed_width)
-                .saturating_sub(right_column_width)
-                .saturating_sub(usize::from(right_width > 0));
-            let title = truncate_end(display_title(e), title_budget);
-            let spacer = if right_width == 0 {
-                String::new()
-            } else {
-                " ".repeat(
-                    row_width
-                        .saturating_sub(fixed_width)
-                        .saturating_sub(display_width(&title))
-                        .saturating_sub(right_column_width),
-                )
-            };
-            let status_color = status
-                .map(|status| agent_status_color(&app.theme, status))
-                .unwrap_or(color);
-            let mut title_spans = vec![
-                Span::styled(branch, Style::default().fg(branch_color)),
-                Span::styled(icon, Style::default().fg(status_color)),
-                Span::styled(title, Style::default().fg(app.theme.text)),
-            ];
-            if let Some(wt) = worktree_badge {
-                title_spans.push(Span::styled(wt, Style::default().fg(app.theme.subtext0)));
-            }
-            if let Some(badge) = open_badge {
-                title_spans.push(Span::styled(badge, Style::default().fg(app.theme.teal)));
-            }
-            if right_width > 0 {
-                title_spans.push(Span::raw(spacer));
-                if let Some(status_label) = status_label {
-                    title_spans.push(Span::styled(
-                        status_label.to_string(),
-                        Style::default().fg(status_color),
-                    ));
-                    if !metadata.is_empty() {
-                        title_spans
-                            .push(Span::styled(" · ", Style::default().fg(app.theme.overlay0)));
-                    }
-                }
-                if !metadata.is_empty() {
-                    title_spans.push(Span::styled(
-                        metadata,
-                        Style::default().fg(app.theme.overlay0),
-                    ));
-                }
-            }
-
-            if e.pane.is_some() || matches!(e.source, Source::Zoxide | Source::Root) {
-                let detail_branch = if group_end { "     " } else { "  │  " };
-                let path_budget = row_width.saturating_sub(display_width(detail_branch));
-                let detail = if e.pane.is_some() {
-                    entry_metadata(e)
-                } else {
-                    display_path(e)
-                };
-                let path = truncate_end(&detail, path_budget);
-                items.push(ListItem::new(vec![
-                    Line::from(title_spans),
-                    Line::from(vec![
-                        Span::styled(detail_branch, Style::default().fg(app.theme.overlay0)),
-                        Span::styled(path, Style::default().fg(app.theme.subtext0)),
-                    ]),
-                ]));
-                item_heights.push((Some(row), 2));
-            } else {
-                items.push(ListItem::new(Line::from(title_spans)));
-                item_heights.push((Some(row), 1));
-            }
+        let status = row_status(app, e, color);
+        let branch = Span::styled(branch, Style::default().fg(branch_color));
+        let (item, height) = if app.config.picker.detailed_rows {
+            detailed_row(app, e, area.width, row_width, group_end, branch, status)
         } else {
-            let status_text = entry_status(e);
-            let status = status_text
-                .map(|status| format!("{} ", status_icon_at(&e.source, status, app.spinner_tick)))
-                .unwrap_or_default();
-            let metadata = if e.pane.is_some() {
-                entry_metadata(e)
-            } else {
-                e.subtitle.clone()
-            };
-            let subtitle = if metadata.is_empty() {
-                String::new()
-            } else {
-                format!("  {metadata}")
-            };
-            let badge_width = open_badge.map(display_width).unwrap_or(0)
-                + worktree_badge.as_deref().map(display_width).unwrap_or(0);
-            let left_len = display_width(branch)
-                + display_width(&status)
-                + display_width(&e.title)
-                + badge_width
-                + display_width(&subtitle);
-            let spacer = score
-                .as_ref()
-                .map(|score| {
-                    " ".repeat(
-                        row_width
-                            .saturating_sub(left_len + display_width(score))
-                            .max(2),
-                    )
-                })
-                .unwrap_or_default();
-            let mut spans = vec![
-                Span::styled(branch, Style::default().fg(branch_color)),
-                Span::styled(
-                    status,
-                    Style::default().fg(status_text
-                        .map(|status| agent_status_color(&app.theme, status))
-                        .unwrap_or(color)),
-                ),
-                Span::styled(e.title.clone(), Style::default().fg(app.theme.text)),
-            ];
-            if let Some(wt) = worktree_badge {
-                spans.push(Span::styled(wt, Style::default().fg(app.theme.subtext0)));
-            }
-            if let Some(badge) = open_badge {
-                spans.push(Span::styled(badge, Style::default().fg(app.theme.teal)));
-            }
-            spans.push(Span::styled(subtitle, Style::default().fg(app.theme.subtext0)));
-            if let Some(score) = score {
-                spans.push(Span::raw(spacer));
-                spans.push(Span::styled(score, Style::default().fg(app.theme.overlay0)));
-            }
-            items.push(ListItem::new(Line::from(spans)));
-            item_heights.push((Some(row), 1));
-        }
+            let score = show_scores
+                .then(|| app.filtered_scores.get(row).map(|s| format!("score {s}")))
+                .flatten();
+            (compact_row(app, e, row_width, branch, status, score), 1)
+        };
+        items.push(item);
+        item_heights.push((Some(row), height));
     }
 
     if app.filtered.is_empty() {
@@ -2178,6 +2033,177 @@ fn draw_list_with_ui(f: &mut Frame, app: &App, area: Rect, ui: &mut UiState) {
             ui.hits.row_entries.push(entry_row);
         }
     }
+}
+
+/// Title line with a right-aligned status/metadata column, plus a detail line
+/// (pane metadata or directory path) for panes and directory sources.
+fn detailed_row<'a>(
+    app: &App,
+    e: &Entry,
+    area_width: u16,
+    row_width: usize,
+    group_end: bool,
+    branch: Span<'a>,
+    status: RowStatus<'_>,
+) -> (ListItem<'a>, usize) {
+    let open_badge = (matches!(e.source, Source::Zoxide | Source::Root | Source::Project)
+        && e.open_in.is_some())
+    .then_some(" [open]");
+    let worktree_badge = (e.source == Source::Workspace)
+        .then(|| e.worktree.as_deref().map(|wt| format!(" [{wt}]")))
+        .flatten();
+    let status_label = status.text.filter(|status| *status != "unknown");
+    let status_label_width = status_label.map(display_width).unwrap_or(0);
+    let raw_path = e.path_text().to_string();
+    let raw_metadata = entry_metadata(e);
+    let meta_width = metadata_width(area_width);
+    let show_metadata = e.pane.is_none()
+        && !matches!(e.source, Source::Zoxide | Source::Root)
+        && meta_width > 0
+        && !raw_metadata.is_empty()
+        && raw_metadata != raw_path;
+    let separator_width = usize::from(show_metadata && status_label.is_some()) * 3;
+    let metadata_budget = meta_width
+        .saturating_sub(status_label_width)
+        .saturating_sub(separator_width);
+    let metadata = if show_metadata {
+        truncate_end(&raw_metadata, metadata_budget)
+    } else {
+        String::new()
+    };
+    let actual_sep = usize::from(!metadata.is_empty() && status_label.is_some()) * 3;
+    let right_width = display_width(&metadata) + actual_sep + status_label_width;
+    let badge_width = open_badge.map(display_width).unwrap_or(0)
+        + worktree_badge.as_deref().map(display_width).unwrap_or(0);
+    let fixed_width = display_width(&branch.content) + display_width(&status.icon) + badge_width;
+    let right_column_width = if right_width > 0 {
+        meta_width.max(right_width)
+    } else {
+        0
+    };
+    let title_budget = row_width
+        .saturating_sub(fixed_width)
+        .saturating_sub(right_column_width)
+        .saturating_sub(usize::from(right_width > 0));
+    let title = truncate_end(display_title(e), title_budget);
+    let spacer = if right_width == 0 {
+        String::new()
+    } else {
+        " ".repeat(
+            row_width
+                .saturating_sub(fixed_width)
+                .saturating_sub(display_width(&title))
+                .saturating_sub(right_column_width),
+        )
+    };
+    let mut title_spans = vec![
+        branch,
+        Span::styled(status.icon, Style::default().fg(status.color)),
+        Span::styled(title, Style::default().fg(app.theme.text)),
+    ];
+    if let Some(wt) = worktree_badge {
+        title_spans.push(Span::styled(wt, Style::default().fg(app.theme.subtext0)));
+    }
+    if let Some(badge) = open_badge {
+        title_spans.push(Span::styled(badge, Style::default().fg(app.theme.teal)));
+    }
+    if right_width > 0 {
+        title_spans.push(Span::raw(spacer));
+        if let Some(status_label) = status_label {
+            title_spans.push(Span::styled(
+                status_label.to_string(),
+                Style::default().fg(status.color),
+            ));
+            if !metadata.is_empty() {
+                title_spans.push(Span::styled(" · ", Style::default().fg(app.theme.overlay0)));
+            }
+        }
+        if !metadata.is_empty() {
+            title_spans.push(Span::styled(
+                metadata,
+                Style::default().fg(app.theme.overlay0),
+            ));
+        }
+    }
+
+    if e.pane.is_none() && !matches!(e.source, Source::Zoxide | Source::Root) {
+        return (ListItem::new(Line::from(title_spans)), 1);
+    }
+    let detail_branch = if group_end { "     " } else { "  │  " };
+    let path_budget = row_width.saturating_sub(display_width(detail_branch));
+    let detail = if e.pane.is_some() {
+        entry_metadata(e)
+    } else {
+        display_path(e)
+    };
+    let path = truncate_end(&detail, path_budget);
+    (
+        ListItem::new(vec![
+            Line::from(title_spans),
+            Line::from(vec![
+                Span::styled(detail_branch, Style::default().fg(app.theme.overlay0)),
+                Span::styled(path, Style::default().fg(app.theme.subtext0)),
+            ]),
+        ]),
+        2,
+    )
+}
+
+/// Single line: title and subtitle, with the match score right-aligned while
+/// a query is active.
+fn compact_row<'a>(
+    app: &App,
+    e: &Entry,
+    row_width: usize,
+    branch: Span<'a>,
+    status: RowStatus<'_>,
+    score: Option<String>,
+) -> ListItem<'a> {
+    let open_badge = (matches!(e.source, Source::Zoxide | Source::Root | Source::Project)
+        && e.open_in.is_some())
+    .then_some(" [open]");
+    let worktree_badge = (e.source == Source::Workspace)
+        .then(|| e.worktree.as_deref().map(|wt| format!(" [{wt}]")))
+        .flatten();
+    let metadata = if e.pane.is_some() {
+        entry_metadata(e)
+    } else {
+        e.subtitle.clone()
+    };
+    let subtitle = if metadata.is_empty() {
+        String::new()
+    } else {
+        format!("  {metadata}")
+    };
+    let badge_width = open_badge.map(display_width).unwrap_or(0)
+        + worktree_badge.as_deref().map(display_width).unwrap_or(0);
+    let left_len = display_width(&branch.content)
+        + display_width(&status.icon)
+        + display_width(&e.title)
+        + badge_width
+        + display_width(&subtitle);
+    let mut spans = vec![
+        branch,
+        Span::styled(status.icon, Style::default().fg(status.color)),
+        Span::styled(e.title.clone(), Style::default().fg(app.theme.text)),
+    ];
+    if let Some(wt) = worktree_badge {
+        spans.push(Span::styled(wt, Style::default().fg(app.theme.subtext0)));
+    }
+    if let Some(badge) = open_badge {
+        spans.push(Span::styled(badge, Style::default().fg(app.theme.teal)));
+    }
+    spans.push(Span::styled(subtitle, Style::default().fg(app.theme.subtext0)));
+    if let Some(score) = score {
+        let spacer = " ".repeat(
+            row_width
+                .saturating_sub(left_len + display_width(&score))
+                .max(2),
+        );
+        spans.push(Span::raw(spacer));
+        spans.push(Span::styled(score, Style::default().fg(app.theme.overlay0)));
+    }
+    ListItem::new(Line::from(spans))
 }
 
 fn draw_merged_list(
@@ -4177,6 +4203,7 @@ mod tests {
         let theme = Theme::load(false);
 
         assert_eq!(agent_status_color(&theme, "blocked"), theme.red);
+        assert_eq!(agent_status_color(&theme, "needs review"), theme.red);
         assert_eq!(agent_status_color(&theme, "working"), theme.yellow);
         assert_eq!(agent_status_color(&theme, "done"), theme.teal);
         assert_eq!(agent_status_color(&theme, "idle"), theme.green);

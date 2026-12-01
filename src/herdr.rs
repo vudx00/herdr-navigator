@@ -106,10 +106,6 @@ pub(crate) fn rename_target_args<'a>(
     Ok([subcommand, "rename", id, new_label])
 }
 
-pub(crate) fn notify_done(body: &str, config: &NotificationsConfig) {
-    notify(body, "done", config);
-}
-
 pub(crate) fn notify_error(body: &str, config: &NotificationsConfig) {
     notify(body, "request", config);
 }

@@ -31,7 +31,7 @@ pub(crate) struct Config {
     pub(crate) agent_aliases: Vec<AgentAliasConfig>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 pub(crate) struct PickerConfig {
     #[serde(default)]
     pub(crate) presentation: Presentation,
@@ -663,9 +663,7 @@ impl Config {
 }
 
 fn herdr_ctrl_prefix() -> Option<char> {
-    let path = crate::paths::config_home().join("herdr/config.toml");
-    let source = fs::read_to_string(path).ok()?;
-    let value: toml::Value = toml::from_str(&source).ok()?;
+    let value = crate::paths::herdr_config()?;
     let prefix = value.get("keys")?.get("prefix")?.as_str()?;
     parse_ctrl_key(prefix)
 }
